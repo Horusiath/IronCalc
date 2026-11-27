@@ -651,10 +651,10 @@ impl CollabModel<'_> {
         } else {
             // Except what the cell inherits from its named style: stamped now, it would become
             // the cell's own and stop following the style. The style gives it back on apply.
-            let registers = &self.workbook.worksheets[i].index.registers.cell_styles;
-            let reference = registers.get(&(at.clone(), PropKind::StyleRef));
+            let reference = self.workbook.worksheets[i].style_guard(&at, PropKind::StyleRef);
+            let reference = Some(reference).filter(|ts| *ts != Timestamp::ZERO);
             let inherited = self
-                .inheritance(i, &at, reference)
+                .inheritance(i, &at, reference.as_ref())
                 .map(|(.., inherited)| inherited);
             let props: Vec<Property> = Property::all(&stored)
                 .into_iter()
@@ -2333,20 +2333,19 @@ fn remove_spill(sheet: &mut Worksheet<Stable>, anchor: (i32, i32), (width, heigh
     }
 }
 
-/// The properties `read` answers for, grouped by the stamp their register `key` holds, oldest
+/// The properties `read` answers for, grouped by the stamp their register holds (`stamp`), oldest
 /// first. A kind with no register entry is at its default and needs no restoring, and so is one
 /// `read` has no value for.
-fn stamped<K: Eq + std::hash::Hash>(
-    registers: &std::collections::HashMap<K, Timestamp>,
-    key: impl Fn(PropKind) -> K,
+fn stamped(
+    stamp: impl Fn(PropKind) -> Option<Timestamp>,
     read: impl Fn(PropKind) -> Option<Property>,
 ) -> Vec<(Vec<Property>, Timestamp)> {
     let mut groups: std::collections::BTreeMap<Timestamp, Vec<Property>> = Default::default();
     for k in PropKind::ALL {
-        let (Some(ts), Some(property)) = (registers.get(&key(k)), read(k)) else {
+        let (Some(ts), Some(property)) = (stamp(k), read(k)) else {
             continue;
         };
-        groups.entry(*ts).or_default().push(property);
+        groups.entry(ts).or_default().push(property);
     }
     groups.into_iter().map(|(ts, props)| (props, ts)).collect()
 }
@@ -2407,8 +2406,7 @@ impl CollabModel<'_> {
                     }),
                 );
                 let props = stamped(
-                    &registers.rows,
-                    |k| (key.clone(), k),
+                    |k| registers.rows.get(&(key.clone(), k)).copied(),
                     |k| self.row_property(i, Some(key), k),
                 );
                 RowSnapshot {
@@ -2455,8 +2453,7 @@ impl CollabModel<'_> {
                     self.cell_snapshots(i, cells.into_iter().flatten());
                 let span = (key.clone(), key.clone());
                 let props = stamped(
-                    &registers.col_spans,
-                    |k| (span.clone(), k),
+                    |k| registers.col_spans.get(&(span.clone(), k)).copied(),
                     |k| self.col_property(col, k),
                 );
                 ColumnSnapshot {
@@ -2481,23 +2478,28 @@ impl CollabModel<'_> {
         Vec<(FractionalKey, CellInput, Timestamp)>,
         Vec<(FractionalKey, Vec<Property>, Timestamp)>,
     ) {
-        let registers = &self.workbook.worksheets[i].index.registers;
+        let sheet = &self.workbook.worksheets[i];
+        let registers = &sheet.index.registers.cells;
         let mut values = Vec::new();
         let mut styles = Vec::new();
         let mut cells: Vec<_> = cells.collect();
         cells.sort_by(|(_, a_axis, _), (_, b_axis, _)| a_axis.cmp(b_axis));
         for (at, key, style) in cells {
+            // A hidden cell has no guards: everything it holds reads as unguarded.
+            let row = sheet.guard_row(&at);
             if let Some(input) = self.cell_input(i, &at) {
-                let ts = registers.cell_values.get(&at).copied().unwrap_or_default();
+                let ts = row.map_or(Timestamp::ZERO, |row| registers.value(&at.1, row));
                 values.push((key.clone(), input, ts));
             }
             if style != 0 {
                 if let Ok(style) = self.workbook.styles.get_style(style) {
                     // One entry per stamp: attributes written together travel together.
-                    let parent = self.workbook.worksheets[i].index.parents.get(&at).copied();
+                    let parent = sheet.index.parents.get(&at).copied();
+                    let own: Vec<(PropKind, Timestamp)> = row
+                        .map(|row| registers.styles_of(&at.1, row).collect())
+                        .unwrap_or_default();
                     for (props, ts) in stamped(
-                        &registers.cell_styles,
-                        |k| (at.clone(), k),
+                        |k| own.iter().find(|(own, _)| *own == k).map(|(_, ts)| *ts),
                         |k| match k {
                             // Put back at its own stamp, so the restored cell owns what it did.
                             PropKind::StyleRef => Some(Property::StyleRef(parent)),
@@ -2569,15 +2571,17 @@ impl CollabModel<'_> {
             }
         }
         // References a row or column delete took along are dead: see `derive_cell`.
-        let registers = &sheet.index.registers.cell_styles;
         let mut cell_parents: Vec<_> = sheet
             .index
             .parents
             .iter()
             .filter_map(|(at, id)| {
-                let reference = registers.get(&(at.clone(), PropKind::StyleRef))?;
+                let reference = sheet.style_guard(at, PropKind::StyleRef);
+                if reference == Timestamp::ZERO {
+                    return None;
+                }
                 (!cell_deleted(&sheet.index, at, reference.hlc)).then(|| {
-                    let owned = owned_categories(registers, at, Some(reference));
+                    let owned = owned_categories(sheet, at, Some(&reference));
                     (at.clone(), *id, owned)
                 })
             })
@@ -4567,9 +4571,36 @@ mod test {
         );
         let expected = WorksheetDimension::new(1, 3, 1, 2);
         assert_eq!(models[0].workbook.worksheets[0].dimension(), expected);
-        // The shown row is not in the snapshot's index: decoding rebuilds it from the content.
+        // The edit's touch keeps the row shown, and the snapshot's index carries it.
         let restored = CollabModel::decode(&models[0].encode(), 4).unwrap();
         assert_eq!(restored.workbook.worksheets, models[0].workbook.worksheets);
+    }
+
+    #[test]
+    fn snapshot_keeps_the_touch_of_an_edit_in_a_deleted_row() {
+        let [mut a, mut b, mut c] = replicas(&[(1, 1, "x"), (1, 2, "y"), (2, 1, "z"), (3, 3, "q")]);
+        b.delete_columns(0, 2, 1).unwrap(); // stamped first, unseen by A
+        let deleted_column = b.flush();
+        a.set_user_input(0, 2, 2, "w".to_string()).unwrap(); // B2, newer than the column delete
+        let edit = a.flush();
+        a.delete_rows(0, 2, 1).unwrap(); // newer still: B2's guard goes with its row
+        let deleted_row = a.flush();
+        for m in [&mut b, &mut c] {
+            deliver(m, 1, &edit);
+            deliver(m, 1, &deleted_row);
+        }
+
+        let mut restored = CollabModel::decode(&c.encode(), 4).unwrap();
+        assert_eq!(restored.workbook, c.workbook);
+        for m in [&mut a, &mut c, &mut restored] {
+            deliver(m, 2, &deleted_column);
+        }
+        // Column B stays, as the edit touched it after the delete; B1 is older than the delete.
+        assert_eq!(restored.workbook.worksheets[0].index.cols.len(), 3);
+        assert_converged(
+            &mut [a, b, c, restored],
+            &[(1, 1, "x"), (1, 2, ""), (2, 3, "q")],
+        );
     }
 
     #[test]

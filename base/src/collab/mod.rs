@@ -13,6 +13,8 @@ pub mod merge;
 pub mod model;
 pub mod naming;
 pub mod patch;
+pub mod registers;
+pub mod run_tree;
 pub mod spill;
 pub mod varint;
 

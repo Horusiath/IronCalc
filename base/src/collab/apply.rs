@@ -32,9 +32,9 @@ use crate::collab::patch::{
     NamedStyleId, NamedStyleProperty, Patch, PropKind, Property, RowState, SeedValue, SheetContent,
     SheetId, SheetIndexSeed, SheetProperty, StableCfRule, StyleCategory, WorkbookProperty,
 };
+use crate::collab::registers::{CellRegisters, SeedRuns};
 use crate::collab::DynError;
 use crate::constants::{DEFAULT_ROW_HEIGHT, LAST_COLUMN, LAST_ROW, ROW_HEIGHT_FACTOR};
-use crate::evaluation::KeyBuild;
 use crate::expressions::parser::stringify::{to_english_string, to_rc_format};
 use crate::expressions::parser::{static_analysis::run_static_analysis_on_node, Node};
 use crate::types::{
@@ -100,7 +100,6 @@ impl Snapshot for CollabModel<'static> {
             model.shared_strings.insert(text.clone(), index);
         }
         for sheet in &mut model.workbook.worksheets {
-            rebuild_touched(&mut sheet.index);
             // A snapshot may hold spills: list them once.
             sheet.index.spills.0 = (sheet.sheet_data.cells())
                 .filter(|(_, _, cell)| matches!(**cell, Cell::SpillCell { .. }))
@@ -188,7 +187,7 @@ fn set_kinds(style: &Style) -> impl Iterator<Item = PropKind> {
 
 /// Returns styles included categories for a given cell.
 pub(crate) fn owned_categories(
-    registers: &HashMap<(StableCellAddress, PropKind), Timestamp>,
+    sheet: &Worksheet<Stable>,
     at: &StableCellAddress,
     reference: Option<&Timestamp>,
 ) -> StyleIncludes {
@@ -200,12 +199,19 @@ pub(crate) fn owned_categories(
         alignment: false,
         protection: false,
     };
+    // A hidden cell has no guards, so owns nothing.
+    let Some(row) = sheet.guard_row(at) else {
+        return owned;
+    };
+    let cells = &sheet.index.registers.cells;
+    // No reference: any guard counts, and the zero stamp is no guard.
+    let reference = reference.copied().unwrap_or_default();
     // One pass over the kinds; a category's first later stamp settles it, the rest are not read.
     for kind in PropKind::STYLE {
         let Some(category) = kind.category() else {
             continue;
         };
-        if !category.included(&owned) && registers.get(&(at.clone(), kind)) > reference {
+        if !category.included(&owned) && cells.style(&at.1, row, kind) > reference {
             category.mark(&mut owned);
         }
     }
@@ -332,6 +338,10 @@ impl Worksheet<Stable> {
                         row.r += count;
                     }
                     sheet_data.insert_rows(at, count);
+                    index
+                        .registers
+                        .cells
+                        .insert_rows(at as u32 - 1, count as u32);
                 }
                 (Axis::Columns, Reorder::Inserted { at, count }) => {
                     sheet_data.insert_columns(at as i32 + 1, count as i32)
@@ -346,6 +356,10 @@ impl Worksheet<Stable> {
                         row.r < first
                     });
                     sheet_data.remove_rows(first, count);
+                    index
+                        .registers
+                        .cells
+                        .remove_rows(first as u32 - 1, count as u32);
                 }
                 (Axis::Columns, Reorder::Removed { at, count }) => {
                     sheet_data.remove_columns(at as i32 + 1, count as i32)
@@ -370,6 +384,10 @@ impl Worksheet<Stable> {
                         span.rotate_right(1);
                     }
                     sheet_data.move_row(from, to);
+                    index
+                        .registers
+                        .cells
+                        .move_row(from as u32 - 1, to as u32 - 1);
                 }
                 (Axis::Columns, Reorder::Moved { from, to }) => {
                     sheet_data.move_column(from as i32 + 1, to as i32 + 1)
@@ -394,13 +412,10 @@ fn retain_cell(
     let Some(cell) = sheet_data.cell_mut(row, column) else {
         return;
     };
-    let keys = (
-        index.rows.key(row as usize - 1),
-        index.cols.key(column as usize - 1),
-    );
-    let kept = match keys {
-        (Some(r), Some(c)) if !matches!(cell, Cell::SpillCell { .. }) => {
-            keep_cell(&index.registers, styles, &(r.clone(), c.clone()), at, cell)
+    let kept = match index.cols.key(column as usize - 1) {
+        Some(col) if !matches!(cell, Cell::SpillCell { .. }) => {
+            let cells = &index.registers.cells;
+            keep_cell(cells, styles, (col, row as u32 - 1), at, cell)
         }
         _ => false,
     };
@@ -449,24 +464,16 @@ fn build_cell(input: &CellInput, style: i32, shared_string: i32, f: i32) -> Cell
 /// Whether a cell outlives a delete stamped `at`: each half survives only under a guard strictly
 /// newer than it, and a surviving half resets the dominated one to its default.
 fn keep_cell(
-    registers: &SheetRegisters,
+    cells: &CellRegisters,
     styles: &mut Styles,
-    address: &StableCellAddress,
+    (col, row): (&FractionalKey, u32),
     at: Hlc,
     cell: &mut Cell,
 ) -> bool {
-    let newer_value = if let Some(v) = registers.cell_values.get(address) {
-        v.hlc > at
-    } else {
-        false
-    };
+    // A real stamp is above zero, so an absent guard never outlives anything.
+    let newer_value = cells.value(col, row).hlc > at;
     // Per attribute: only the ones stamped after the delete survive it.
-    let kept = |k| {
-        registers
-            .cell_styles
-            .get(&(address.clone(), k))
-            .is_some_and(|s| s.hlc > at)
-    };
+    let kept = |k| cells.style(col, row, k).hlc > at;
     let any_style = PropKind::STYLE.into_iter().any(kept);
     if newer_value && !any_style {
         cell.set_style(0);
@@ -513,38 +520,6 @@ fn touch_cell(sheet: &mut Worksheet<Stable>, at: &StableCellAddress, ts: Hlc) ->
     }
     sheet.index.reordered.0 |= row || col;
     ts <= row_removed || ts <= col_removed
-}
-
-fn rebuild_touched(index: &mut StableIndexes) {
-    let registers = &index.registers;
-    let (row_floor, col_floor) = (index.rows.moved_floor(), index.cols.moved_floor());
-    let mut rows: HashMap<_, _, KeyBuild> = HashMap::default();
-    let mut cols: HashMap<_, _, KeyBuild> = HashMap::default();
-    let cells = (registers.cell_values.iter())
-        .chain((registers.cell_styles.iter()).map(|((at, _), ts)| (at, ts)));
-    for ((row, col), ts) in cells {
-        if ts.hlc > row_floor {
-            let stamp = rows.entry(row).or_insert(ts.hlc);
-            *stamp = (*stamp).max(ts.hlc);
-        }
-        if ts.hlc > col_floor {
-            let stamp = cols.entry(col).or_insert(ts.hlc);
-            *stamp = (*stamp).max(ts.hlc);
-        }
-    }
-    for (row, ts) in rows {
-        index.rows.touch(row, ts);
-    }
-    for (col, ts) in cols {
-        index.cols.touch(col, ts);
-    }
-    // The active order already reflects every touch: it was encoded, or seeded, after them.
-    debug_assert!(
-        index.rows.reorders().is_empty() && index.cols.reorders().is_empty(),
-        "a rebuilt touch changed visibility"
-    );
-    index.rows.clear_reorders();
-    index.cols.clear_reorders();
 }
 
 /// Puts a row's record back among the visible ones if the row is visible again: called for every
@@ -913,11 +888,11 @@ impl CollabModel<'_> {
         reference: Option<&Timestamp>,
     ) -> Option<(i32, &NamedStyle, StyleIncludes)> {
         let meta = &self.workbook.meta;
-        let index = &self.workbook.worksheets[sheet_idx].index;
-        let id = index.parents.get(at)?;
+        let sheet = &self.workbook.worksheets[sheet_idx];
+        let id = sheet.index.parents.get(at)?;
         let definition = meta.named_styles.get(id)?.definition.value.as_deref()?;
         let xf_id = *meta.style_xf.get(id)?;
-        let owned = owned_categories(&index.registers.cell_styles, at, reference);
+        let owned = owned_categories(sheet, at, reference);
         let inherit = |category: StyleCategory| {
             category.included(&definition.includes) && !category.included(&owned)
         };
@@ -934,17 +909,15 @@ impl CollabModel<'_> {
 
     /// Recomputes cell `at`'s look from its named style: the one place a parent reaches a cell.
     fn derive_cell(&mut self, sheet_idx: usize, at: &StableCellAddress) {
-        let index = &self.workbook.worksheets[sheet_idx].index;
-        let reference = index
-            .registers
-            .cell_styles
-            .get(&(at.clone(), PropKind::StyleRef));
+        let sheet = &self.workbook.worksheets[sheet_idx];
+        let reference =
+            Some(sheet.style_guard(at, PropKind::StyleRef)).filter(|ts| *ts != Timestamp::ZERO);
         // A row or column delete that outranks the reference took it along with the cell.
-        if reference.is_some_and(|ts| cell_deleted(index, at, ts.hlc)) {
+        if reference.is_some_and(|ts| cell_deleted(&sheet.index, at, ts.hlc)) {
             return;
         }
         let parent = self
-            .inheritance(sheet_idx, at, reference)
+            .inheritance(sheet_idx, at, reference.as_ref())
             .map(|(xf_id, definition, inherited)| (xf_id, definition.style.clone(), inherited));
         let sheet = &mut self.workbook.worksheets[sheet_idx];
         // Hidden: nothing to show, and a revive re-derives it.
@@ -1339,9 +1312,11 @@ impl CollabModel<'_> {
                 let ts = at_ts.as_ref().unwrap_or(ts);
                 let sheet = &mut self.workbook.worksheets[i];
                 let dead = touch_cell(sheet, at, ts.hlc);
-                // The guard is written either way; only the content is dead under a removal.
-                let won = wins(&mut sheet.index.registers.cell_values, at, ts);
-                if !won || dead {
+                // A dead or hidden write leaves no guard: a delete zeroes the guards it dominates.
+                let Some(row) = sheet.guard_row(at).filter(|_| !dead) else {
+                    return Ok(());
+                };
+                if !(sheet.index.registers.cells).wins_value(&at.1, row, ts) {
                     return Ok(());
                 }
                 self.write_cell(i, at, value.as_ref());
@@ -1359,14 +1334,13 @@ impl CollabModel<'_> {
                 let ts = at_ts.as_ref().unwrap_or(ts);
                 let sheet = &mut self.workbook.worksheets[i];
                 let dead = touch_cell(sheet, at, ts.hlc);
+                // A dead or hidden write leaves no guard: a delete zeroes the guards it dominates.
+                let Some(row) = sheet.guard_row(at).filter(|_| !dead) else {
+                    return Ok(());
+                };
                 let index = &mut self.workbook.worksheets[i].index;
-                let won = winning(
-                    &mut index.registers.cell_styles,
-                    |k| (at.clone(), k),
-                    props,
-                    ts,
-                );
-                if won.is_empty() || dead {
+                let won = (index.registers.cells).winning_styles(&at.1, row, props, ts);
+                if won.is_empty() {
                     return Ok(());
                 }
                 let reference = won.iter().find_map(|p| match p {
@@ -1384,7 +1358,6 @@ impl CollabModel<'_> {
                 }
                 let parented = reference.is_some() || index.parents.contains_key(at);
                 let sheet = &mut self.workbook.worksheets[i];
-                // A key with no position names nothing visible: registers only.
                 let Some(position) = sheet.ordinal(at) else {
                     return Ok(());
                 };
@@ -1444,6 +1417,14 @@ impl CollabModel<'_> {
                     .iter()
                     .map(|k| sheet.index.rows.position_of(k))
                     .collect();
+                // The delete zeroes every cell guard it dominates, whether the row stays or not:
+                // the guards of a row it hides go with the splice on every replica anyway.
+                let mut spans: Vec<u32> = before.iter().flatten().map(|&p| p as u32).collect();
+                spans.sort_unstable();
+                for span in spans.chunk_by(|a, b| a + 1 == *b) {
+                    let cells = &mut sheet.index.registers.cells;
+                    cells.clear_obsolete_rows(span[0], span.len() as u32, ts.hlc);
+                }
                 sheet.index.rows.remove_keys_at(keys, ts.hlc);
                 // The delete is one more write per register: it takes what it outranks and leaves
                 // what a newer write already claimed.
@@ -1519,6 +1500,10 @@ impl CollabModel<'_> {
                 sheet.index.cols.remove_keys_at(keys, ts.hlc);
                 sheet.apply_reorder(Axis::Columns);
                 let ids = identities(&sheet.index.cols, keys);
+                // The delete zeroes every cell guard it dominates, the column visible or not.
+                for key in &ids {
+                    (sheet.index.registers.cells).clear_obsolete_column(key, ts.hlc);
+                }
                 // Spans are regions, not sets of columns: what they cover resolves against the
                 // index, which just shrank. Cells of a column still visible go one by one.
                 let columns: Vec<i32> = ids
@@ -1986,7 +1971,7 @@ impl CollabModel<'_> {
     /// Writes `value` into cell `at` of the `i`-th worksheet, `None` clearing it. The style already
     /// on the cell survives — it is a register of its own.
     fn write_cell(&mut self, i: usize, at: &StableCellAddress, value: Option<&CellInput>) {
-        // A key with no position names nothing visible: the write lands in the registers only.
+        // A key with no position names nothing visible: there is nothing to write.
         let Some((row, column)) = self.workbook.worksheets[i].ordinal(at) else {
             return;
         };
@@ -2147,6 +2132,8 @@ impl CollabModel<'_> {
         let strings: Vec<i32> = (content.strings.iter())
             .map(|text| self.intern_string(text))
             .collect();
+
+        let mut runs = SeedRuns::default();
         for seed in &content.cells {
             let sheet = &mut self.workbook.worksheets[i];
             let (row, column) = (seed.row as i32, seed.column as i32);
@@ -2166,9 +2153,11 @@ impl CollabModel<'_> {
                 }
                 None => (0, &[][..]),
             };
-            let registers = &mut sheet.index.registers;
+            let cells = &mut sheet.index.registers.cells;
+            // The key resolved, so the row is in the index: guards sit 0-based.
+            let guard_row = seed.row - 1;
             for &kind in kinds {
-                registers.cell_styles.insert((at.clone(), kind), *ts);
+                runs.style(cells, &at.1, guard_row, kind, *ts);
             }
             let Some(value) = &seed.value else {
                 if s != 0 {
@@ -2178,7 +2167,7 @@ impl CollabModel<'_> {
                 }
                 continue;
             };
-            registers.cell_values.insert(at.clone(), *ts);
+            runs.value(cells, &at.1, guard_row, *ts);
             let cell = match value {
                 SeedValue::Number(v) => Cell::NumberCell { v: *v, s },
                 SeedValue::Boolean(v) => Cell::BooleanCell { v: *v, s },
@@ -2200,22 +2189,26 @@ impl CollabModel<'_> {
             };
             sheet.sheet_data.set_cell(row, column, cell);
         }
+        runs.finish(&mut self.workbook.worksheets[i].index.registers.cells);
 
         let below = Timestamp::new(Hlc::new(ts.hlc.get().saturating_sub(1)), ts.session);
         for (at, id, owned) in &content.cell_parents {
-            let index = &mut self.workbook.worksheets[i].index;
-            index.parents.insert(at.clone(), *id);
-            let registers = &mut index.registers.cell_styles;
-            registers.insert((at.clone(), PropKind::StyleRef), below);
-            for kind in PropKind::STYLE {
-                let Some(category) = kind.category() else {
-                    continue;
-                };
-                let key = (at.clone(), kind);
-                if category.included(owned) {
-                    registers.insert(key, *ts);
-                } else if let Some(stamp) = registers.get_mut(&key) {
-                    *stamp = below;
+            let sheet = &mut self.workbook.worksheets[i];
+            sheet.index.parents.insert(at.clone(), *id);
+            // A hidden cell has no guards; a revive re-derives it.
+            if let Some(row) = sheet.guard_row(at) {
+                let cells = &mut sheet.index.registers.cells;
+                let col = &at.1;
+                cells.set_style(col, row, PropKind::StyleRef, below);
+                for kind in PropKind::STYLE {
+                    let Some(category) = kind.category() else {
+                        continue;
+                    };
+                    if category.included(owned) {
+                        cells.set_style(col, row, kind, *ts);
+                    } else if cells.style(col, row, kind) != Timestamp::ZERO {
+                        cells.set_style(col, row, kind, below);
+                    }
                 }
             }
             self.derive_cell(i, at);
@@ -2266,7 +2259,6 @@ impl CollabModel<'_> {
             insert_cf(sheet, key.clone(), cf);
         }
         rank_cf(&mut self.workbook.worksheets[i]);
-        rebuild_touched(&mut self.workbook.worksheets[i].index);
 
         // sometimes we couldn't resolve location of internal link (it doesn't exist yet), so we
         // need to remember it

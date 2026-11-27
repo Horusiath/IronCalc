@@ -60,14 +60,17 @@ pub struct Timestamp {
 const _: () = assert!(std::mem::size_of::<Timestamp>() == 12);
 
 impl Timestamp {
-    pub fn new(hlc: Hlc, session: SessionId) -> Self {
+    /// No write at all: below every stamp a replica mints, since sessions are non-zero.
+    pub const ZERO: Timestamp = Timestamp::new(Hlc::new(0), 0);
+
+    pub const fn new(hlc: Hlc, session: SessionId) -> Self {
         Timestamp { hlc, session }
     }
 }
 
 impl Default for Timestamp {
     fn default() -> Self {
-        Timestamp::new(Hlc::new(0), 0)
+        Timestamp::ZERO
     }
 }
 

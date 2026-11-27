@@ -48,7 +48,7 @@ pub fn virtual_ordinal(key: &FractionalKey) -> Option<u32> {
 /// The two are the same key until the element is moved. A move mints a fresh key for the new
 /// position and keeps the original as the element's [identity](Entry::identity), so peers that only
 /// know the element by the key it was minted as can still find it.
-#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub key: FractionalKey,
     /// - On an identity record: the destination it sits on ([FractionalKey::NULL] for its own key).
@@ -58,17 +58,8 @@ pub struct Entry {
     pub moved_at: Hlc,
     /// Newest removal, kept after a revive. Zero when never removed.
     pub removed_at: Hlc,
-    /// Newest cell edit under the element. Not encoded; rebuilt from the cell registers.
+    /// Newest cell edit under the element.
     pub touched_at: Hlc,
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-            && self.moved == other.moved
-            && self.moved_at == other.moved_at
-            && self.removed_at == other.removed_at
-    }
 }
 
 impl Entry {
@@ -427,13 +418,6 @@ impl FractionalIndex {
             self.settle(identity, None);
             (true, removed_at)
         }
-    }
-
-    /// The oldest `moved_at` on record: a touch no newer than it is already outranked by every
-    /// element's own insert or move.
-    pub(crate) fn moved_floor(&self) -> Hlc {
-        let stamps = self.active.iter().chain(&self.moved).map(|e| e.moved_at);
-        stamps.min().unwrap_or(Hlc::new(0))
     }
 
     /// The key of the position `identity`'s element holds, `None` when it holds none.
@@ -1852,35 +1836,6 @@ mod test {
         assert_eq!(fi.remove_key_at(key, at(20)), Some(key.clone()));
         assert_eq!(identity_order(&fi), hidden);
         assert_eq!(removed_at(&fi, key), Some(at(20)));
-    }
-
-    /// `touched_at` is not encoded: a decoded index has none, and equals the original anyway.
-    #[test]
-    fn encode_drops_touched_at_and_keeps_removed_at() {
-        let (mut fi, keys) = tracked(3);
-        let d = fi.create_keys(3, 1).next().unwrap();
-        fi.apply_move(&keys[0], d, at(10));
-        fi.remove_key_at(&keys[0], at(20));
-        fi.remove_key_at(&keys[1], at(20));
-        fi.touch(&keys[1], at(30));
-        fi.touch(&keys[2], at(40));
-
-        let decoded = FractionalIndex::decode(&fi.encode().unwrap(), fi.suffix).unwrap();
-        assert_eq!(decoded, fi.fi);
-        assert_eq!(identity_order(&decoded), identity_order(&fi));
-        let all = |fi: &FractionalIndex| {
-            fi.active
-                .iter()
-                .chain(&fi.moved)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert!(all(&decoded).iter().all(|e| e.touched_at == Hlc::new(0)));
-        for key in &keys {
-            assert_eq!(removed_at(&decoded, key), removed_at(&fi, key));
-        }
-        assert_eq!(removed_at(&decoded, &keys[0]), Some(at(20)));
-        assert_eq!(removed_at(&decoded, &keys[2]), None);
     }
 
     /// A removed element's records are the ones no key resolves to an active position through.

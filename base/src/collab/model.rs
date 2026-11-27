@@ -6,6 +6,7 @@ use crate::collab::patch::{
     CfPropKind, DefinedNameBody, DefinedNameId, NamedStyle, NamedStyleId, Patch, PropKind, SheetId,
     SheetPropKind, WorkbookPropKind,
 };
+use crate::collab::registers::CellRegisters;
 use crate::constants::{COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH};
 use crate::expressions::parser::Parser;
 use crate::language::get_default_language;
@@ -321,13 +322,9 @@ impl std::ops::BitOrAssign for Derive {
 /// The last-write guard of every register a sheet owns: only the [`Timestamp`] that last won each,
 /// never the value — values stay unwrapped in the worksheet's ordinary fields, as under ordinal
 /// addressing.
-///
-/// An entry outlives its subject: deleting a row keeps its cells' guards, so a concurrent write to
-/// one of them older than the delete loses to it. A newer one brings the row back.
 #[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
 pub struct SheetRegisters {
-    pub cell_values: HashMap<StableCellAddress, Timestamp>,
-    pub cell_styles: HashMap<(StableCellAddress, PropKind), Timestamp>,
+    pub cells: CellRegisters,
     pub rows: HashMap<(FractionalKey, PropKind), Timestamp>,
     pub col_spans: HashMap<((FractionalKey, FractionalKey), PropKind), Timestamp>,
     pub props: HashMap<SheetPropKind, Timestamp>,
@@ -489,6 +486,19 @@ impl Worksheet<Stable> {
             Stable::row_ordinal(&self.index, &at.0)?,
             Stable::col_ordinal(&self.index, &at.1)?,
         ))
+    }
+
+    /// The 0-based row the guards of cell `at` sit at in [`CellRegisters`], `None` while the cell
+    /// is not visible: a hidden cell has no guards.
+    pub(crate) fn guard_row(&self, at: &StableCellAddress) -> Option<u32> {
+        self.ordinal(at).map(|(row, _)| row as u32 - 1)
+    }
+
+    /// The `kind` guard of cell `at`, zero when it has none.
+    pub(crate) fn style_guard(&self, at: &StableCellAddress, kind: PropKind) -> Timestamp {
+        self.guard_row(at).map_or(Timestamp::ZERO, |row| {
+            self.index.registers.cells.style(&at.1, row, kind)
+        })
     }
 
     /// The style patches wrote at `(row, column)`, `None` for no cell. A spill's own style comes

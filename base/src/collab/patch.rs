@@ -784,6 +784,13 @@ pub enum PropKind {
     StyleRef,
 }
 
+impl PropKind {
+    #[inline]
+    pub fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
 /// A formatting category a named style may include (Excel's "Style Includes").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StyleCategory {

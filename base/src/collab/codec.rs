@@ -2,7 +2,7 @@
 //! [`FractionalIndex`](crate::collab::fractional_index::FractionalIndex).
 //!
 //! An index holds one [`Entry`] per row, column, sheet and conditional-formatting rule, and the
-//! whole thing is serialized on every snapshot. Entry by entry, each one is two keys and two
+//! whole thing is serialized on every snapshot. Entry by entry, each one is two keys and three
 //! [`Hlc`]s, and a general-purpose coder can only compress what it happens to see side by side —
 //! fields of unrelated shape.
 //!
@@ -35,14 +35,15 @@
 //!
 //! # Layout
 //!
-//! One column group per encoded field of [`Entry`] (`touched_at` is derived, and not encoded):
+//! One column group per field of [`Entry`]:
 //!
 //! ```text
-//! table := count:uvarint ++ if count > 0 { key ++ moved_at ++ removed_at ++ moved }
+//! table := count:uvarint ++ if count > 0 { key ++ moved_at ++ removed_at ++ touched_at ++ moved }
 //!
 //! key        := key_positions ++ sessions
 //! moved_at   := stamps
 //! removed_at := stamps
+//! touched_at := stamps
 //! moved      := moved_positions ++ sessions
 //! ```
 //!
@@ -245,6 +246,7 @@ pub fn encode_entries(entries: &[Entry], out: &mut Vec<u8>) -> Result<(), CodecE
     write_key_column(out, entries);
     write_stamp_column(out, entries, |e| e.moved_at)?;
     write_stamp_column(out, entries, |e| e.removed_at)?;
+    write_stamp_column(out, entries, |e| e.touched_at)?;
     write_moved_column(out, entries);
     Ok(())
 }
@@ -260,25 +262,29 @@ pub fn decode_entries(input: &mut &[u8]) -> Result<Vec<Entry>, CodecError> {
     let keys = read_key_column(input, count)?;
     let moved_at = read_stamp_column(input, count)?;
     let removed_at = read_stamp_column(input, count)?;
+    let touched_at = read_stamp_column(input, count)?;
     let moved = read_moved_column(input, count)?;
     // Every reader loops until its column has accounted for exactly `count` entries, so the zip
     // below cannot truncate. Asserted rather than assumed, because a reader that came back short
     // would silently produce a smaller index instead of failing.
     debug_assert!(keys.len() == count && moved_at.len() == count && moved.len() == count);
-    debug_assert!(removed_at.len() == count);
+    debug_assert!(removed_at.len() == count && touched_at.len() == count);
 
     let entries: Vec<Entry> = keys
         .into_iter()
         .zip(moved_at)
         .zip(removed_at)
+        .zip(touched_at)
         .zip(moved)
-        .map(|(((key, moved_at), removed_at), moved)| Entry {
-            key,
-            moved,
-            moved_at,
-            removed_at,
-            touched_at: Hlc::new(0),
-        })
+        .map(
+            |((((key, moved_at), removed_at), touched_at), moved)| Entry {
+                key,
+                moved,
+                moved_at,
+                removed_at,
+                touched_at,
+            },
+        )
         .collect();
     check_strictly_increasing(&entries)?;
     Ok(entries)
@@ -709,6 +715,13 @@ mod test {
         let decoded = decode_entries(&mut cursor).expect("decoding should succeed");
         assert!(cursor.is_empty(), "decoder left {} bytes", cursor.len());
         assert_eq!(decoded.as_slice(), entries, "value round-trip failed");
+        let touched =
+            |entries: &[Entry]| -> Vec<Hlc> { entries.iter().map(|e| e.touched_at).collect() };
+        assert_eq!(
+            touched(&decoded),
+            touched(entries),
+            "touched_at round-trip failed"
+        );
 
         // The encoder picks one spelling per value, so re-encoding what we just read has to
         // reproduce the same bytes. This is what fails if a compression rule stops firing.
@@ -1093,6 +1106,9 @@ mod test {
             write_ivarint(&mut payload, 0); // never removed
             write_ivarint(&mut payload, REPEAT_MARKER);
             write_uvarint(&mut payload, 1);
+            write_ivarint(&mut payload, 0); // never touched
+            write_ivarint(&mut payload, REPEAT_MARKER);
+            write_uvarint(&mut payload, 1);
             write_uvarint(&mut payload, NULL_MARKER);
             write_uvarint(&mut payload, 2);
             payload
@@ -1210,7 +1226,7 @@ mod test {
                 write_position_literal(&mut naive, position_of(&e.key));
             }
             assert!(
-                encoded.len() <= naive.len() + 15,
+                encoded.len() <= naive.len() + 18,
                 "{count} entries: {} bytes beats neither literals nor the other columns",
                 encoded.len()
             );

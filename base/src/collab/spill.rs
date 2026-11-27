@@ -3,9 +3,8 @@ pub(crate) mod test {
     #![allow(clippy::unwrap_used)]
     use crate::collab::apply::SNAPSHOT_FORMAT_VERSION;
     use crate::collab::formula::StableRef;
-    use crate::collab::log::Snapshot;
+    use crate::collab::log::{Snapshot, Timestamp};
     use crate::collab::model::{CollabModel, Stable};
-    use crate::collab::patch::PropKind;
     use crate::expressions::parser::Node;
     use crate::types::{ArrayKind, Cell};
     use crate::user_model::CellArrayStructure;
@@ -124,18 +123,14 @@ pub(crate) mod test {
                     assert!(listed, "spill at ({row}, {column}) is not listed");
                     continue;
                 }
-                let keys = (
-                    index.rows.key(row as usize - 1),
-                    index.cols.key(column as usize - 1),
-                );
-                let (Some(r), Some(c)) = keys else {
+                let in_index =
+                    (index.rows.key(row as usize - 1)).zip(index.cols.key(column as usize - 1));
+                let Some((_, c)) = in_index else {
                     unreachable!("{cell:?} at ({row}, {column}) is outside the index");
                 };
-                let at = (r.clone(), c.clone());
-                let registers = &index.registers;
-                let written = registers.cell_values.contains_key(&at)
-                    || (PropKind::ALL.into_iter())
-                        .any(|kind| registers.cell_styles.contains_key(&(at.clone(), kind)));
+                let (cells, guard_row) = (&index.registers.cells, row as u32 - 1);
+                let written = cells.value(c, guard_row) != Timestamp::ZERO
+                    || cells.styles_of(c, guard_row).next().is_some();
                 assert!(written, "{cell:?} at ({row}, {column}) has no register");
             }
             // Row records sit under a visible row, in order, and a hidden row's record waits in
@@ -164,20 +159,13 @@ pub(crate) mod test {
                     matches!(cell.as_deref(), Some(Cell::SpillCell { .. })),
                     "covered style {s} at ({row}, {column}) is under {cell:?}"
                 );
-                let keys = (
-                    index.rows.key(row as usize - 1),
-                    index.cols.key(column as usize - 1),
-                );
-                let (Some(r), Some(c)) = keys else {
+                let in_index =
+                    (index.rows.key(row as usize - 1)).zip(index.cols.key(column as usize - 1));
+                let Some((_, c)) = in_index else {
                     unreachable!("covered style {s} at ({row}, {column}) is outside the index");
                 };
-                let at = (r.clone(), c.clone());
-                let styled = (PropKind::ALL.into_iter()).any(|kind| {
-                    index
-                        .registers
-                        .cell_styles
-                        .contains_key(&(at.clone(), kind))
-                });
+                let cells = &index.registers.cells;
+                let styled = cells.styles_of(c, row as u32 - 1).next().is_some();
                 assert!(
                     styled,
                     "covered style {s} at ({row}, {column}) has no register"

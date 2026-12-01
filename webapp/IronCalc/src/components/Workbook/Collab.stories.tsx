@@ -1,8 +1,17 @@
+import type { PresenceUser } from "@ironcalc/wasm";
 import type { Meta, StoryObj } from "@storybook/react";
 import { useEffect, useRef, useState } from "react";
 import { IronCalc, init, Model } from "../../index";
 
 const SYNC_INTERVAL_MS = 200;
+const HEARTBEAT_MS = 1500;
+// Short, so going offline visibly drops the peer.
+const PRESENCE_TIMEOUT_MS = 3000;
+
+const USERS: [PresenceUser, PresenceUser] = [
+  { user_id: "alice", name: "Alice", color: "#7048E8" },
+  { user_id: "bob", name: "Bob", color: "#1C7ED6" },
+];
 
 interface PaneProps {
   label: string;
@@ -84,6 +93,25 @@ const CollabModel = Model as unknown as {
   ): Model;
 };
 
+// Presence, likewise, exists only in the collab build.
+interface PresenceModel {
+  setPresenceUser(user: PresenceUser): void;
+  flushPresence(force: boolean): Uint8Array;
+  applyPresence(bytes: Uint8Array, nowMs: number): void;
+  expirePresence(nowMs: number, timeoutMs: number): number[];
+}
+
+function presenceOf(model: Model): PresenceModel {
+  return model as unknown as PresenceModel;
+}
+
+/** Binds the two sessions to their users. */
+function withUsers(models: [Model, Model]): [Model, Model] {
+  presenceOf(models[0]).setPresenceUser(USERS[0]);
+  presenceOf(models[1]).setPresenceUser(USERS[1]);
+  return models;
+}
+
 /** Minimal RFC 4180 parser: quoted fields, doubled quotes, CRLF or LF rows. */
 function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
@@ -149,7 +177,7 @@ function CollabDemo() {
       const a = new CollabModel("demo", "en", "UTC", "en", 1);
       const b = CollabModel.fromBytes(a.toBytes(), 2);
       if (!cancelled) {
-        setModels([a, b]);
+        setModels(withUsers([a, b]));
       }
     }
 
@@ -164,10 +192,40 @@ function CollabDemo() {
       return;
     }
     const [a, b] = models;
+    const repaint = (receiver: 0 | 1) => {
+      setRevisions((current) => {
+        const next: [number, number] = [current[0], current[1]];
+        next[receiver] += 1;
+        return next;
+      });
+    };
+    const isOffline = () => offlineRef.current[0] || offlineRef.current[1];
+    // Presence is a separate channel: never queued, the newest state wins.
+    const shipPresence = (
+      from: Model,
+      to: Model,
+      receiver: 0 | 1,
+      force: boolean,
+    ) => {
+      const bytes = presenceOf(from).flushPresence(force);
+      if (bytes.length === 0) {
+        return;
+      }
+      presenceOf(to).applyPresence(bytes, Date.now());
+      repaint(receiver);
+    };
     const timer = setInterval(() => {
+      // Expiry runs offline too: that is what drops a silent peer.
+      const now = Date.now();
+      if (presenceOf(a).expirePresence(now, PRESENCE_TIMEOUT_MS).length > 0) {
+        repaint(0);
+      }
+      if (presenceOf(b).expirePresence(now, PRESENCE_TIMEOUT_MS).length > 0) {
+        repaint(1);
+      }
       // A checked box partitions that session in both directions. The pending
       // queue inside the model is the offline buffer, there is no JS queue.
-      if (offlineRef.current[0] || offlineRef.current[1]) {
+      if (isOffline()) {
         return;
       }
       const transfer = (from: Model, to: Model, receiver: 0 | 1) => {
@@ -181,16 +239,24 @@ function CollabDemo() {
         setStatus(
           `session ${receiver + 1} applied ${diffs.length} bytes in ${elapsed} ms`,
         );
-        setRevisions((current) => {
-          const next: [number, number] = [current[0], current[1]];
-          next[receiver] += 1;
-          return next;
-        });
+        repaint(receiver);
       };
       transfer(a, b, 1);
       transfer(b, a, 0);
+      shipPresence(a, b, 1, false);
+      shipPresence(b, a, 0, false);
     }, SYNC_INTERVAL_MS);
-    return () => clearInterval(timer);
+    const heartbeat = setInterval(() => {
+      if (isOffline()) {
+        return;
+      }
+      shipPresence(a, b, 1, true);
+      shipPresence(b, a, 0, true);
+    }, HEARTBEAT_MS);
+    return () => {
+      clearInterval(timer);
+      clearInterval(heartbeat);
+    };
   }, [models]);
 
   if (!models) {
@@ -230,7 +296,7 @@ function CollabDemo() {
       } else {
         const a = CollabModel.fromXlsx(bytes, file.name, "en", "UTC", "en", 1);
         const b = CollabModel.fromBytes(a.toBytes(), 2);
-        setModels([a, b]);
+        setModels(withUsers([a, b]));
         setRevisions([0, 0]);
         setGeneration((g) => g + 1);
         setStatus(
@@ -327,7 +393,9 @@ const meta = {
         component: `Two independent workbook widgets backed by two collaborative
 models (sessions 1 and 2) that exchange diffs every ${SYNC_INTERVAL_MS}ms.
 Load an .xlsx to import it into both sessions, or a .csv to type its cells
-into session 1 and watch them sync. Needs the \`make collab\` wasm build.`,
+into session 1 and watch them sync. Each session also shows the other's
+selection (Alice and Bob); going offline drops the peer after
+${PRESENCE_TIMEOUT_MS}ms. Needs the \`make collab\` wasm build.`,
       },
     },
   },

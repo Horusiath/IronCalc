@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "../Button/Button";
 import { IconButton } from "../Button/IconButton";
 import { Menu } from "../Menu/Menu";
+import { getPresence, type PresenceUser, presenceBySheet } from "../presence";
 import { getLocaleDisplayName } from "../RightDrawer/RegionalSettings/RegionalSettings";
 import { Tooltip } from "../Tooltip/Tooltip";
 import type { WorkbookState } from "../workbookState";
@@ -30,6 +31,8 @@ export interface SheetTabBarProps {
   canEdit: boolean;
 }
 
+const NO_PRESENCE: PresenceUser[] = [];
+
 function SheetTabBar(props: SheetTabBarProps) {
   const { t } = useTranslation();
   const { workbookState, onSheetSelected, sheets, selectedIndex } = props;
@@ -44,6 +47,7 @@ function SheetTabBar(props: SheetTabBarProps) {
       };
     })
     .filter((s) => s.state === "visible");
+  const presence = presenceBySheet(getPresence(props.model));
 
   return (
     <div className="ic-sheet-tab-bar-container">
@@ -103,6 +107,7 @@ function SheetTabBar(props: SheetTabBarProps) {
               model={props.model}
               currentTheme={props.model.getTheme()}
               onMoveSheet={props.onMoveSheet}
+              presence={presence.get(tab.index) ?? NO_PRESENCE}
             />
           ))}
         </div>

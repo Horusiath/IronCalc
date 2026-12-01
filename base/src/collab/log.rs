@@ -27,6 +27,7 @@
 
 use crate::collab::hlc::Hlc;
 use crate::collab::patch::Patch;
+use crate::collab::presence::PresenceUpdate;
 use bitcode::{Decode, Encode};
 
 /// Identifies a replica.
@@ -148,10 +149,22 @@ pub trait Snapshot: Consumer + Sized {
     fn decode(bytes: &[u8], session: SessionId) -> Result<Self, Self::Error>;
 }
 
-/// Implemented by consumers that can be returned to their empty state, for frameworks that
-/// re-linearize history and need to replay it from scratch.
-pub trait Resettable: Consumer {
-    fn reset(&mut self);
+/// Who is connected and what they look at: a second channel next to the log, never committed.
+/// Updates may be dropped, duplicated or reordered; per session the newest stamp wins.
+pub trait Presence {
+    type Error;
+    /// Deliver peers' presence. Idempotent; stale stamps are ignored. `now_ms` is local time.
+    fn apply_presence(
+        &mut self,
+        updates: &[PresenceUpdate],
+        now_ms: u64,
+    ) -> Result<(), Self::Error>;
+    /// Our own state to ship: when it changed since the last call, or `force` (heartbeat).
+    fn flush_presence(&mut self, force: bool) -> Option<PresenceUpdate>;
+    /// A leave message to send before closing the connection.
+    fn leave_presence(&mut self) -> PresenceUpdate;
+    /// Forget peers whose `seen_ms` is older than `now_ms - timeout_ms`. Returns who was dropped.
+    fn expire_presence(&mut self, now_ms: u64, timeout_ms: u64) -> Vec<SessionId>;
 }
 
 #[cfg(test)]

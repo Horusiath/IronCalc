@@ -9,6 +9,8 @@ mod test_circular_references;
 #[cfg(feature = "collab")]
 mod test_collab_oracle;
 #[cfg(feature = "collab")]
+mod test_collab_presence;
+#[cfg(feature = "collab")]
 mod test_collab_user_model;
 mod test_column_width;
 mod test_criteria;

@@ -29,6 +29,50 @@
   user-select: none;
 }
 
+.ic-sheet-tab-presence {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  margin-right: 4px;
+}
+
+.ic-sheet-tab-avatar,
+.ic-sheet-tab-presence-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 20px;
+  border-radius: 10px;
+  background-color: var(--palette-grey-200);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+}
+
+.ic-sheet-tab-avatar {
+  width: 20px;
+  overflow: hidden;
+  border: 2px solid;
+}
+
+.ic-sheet-tab-presence > * + * {
+  margin-left: -6px;
+}
+
+.ic-sheet-tab-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ic-sheet-tab-presence-more {
+  min-width: 20px;
+  padding: 0 4px;
+  border: 2px solid var(--palette-common-white);
+}
+
 .ic-sheet-tab-menu-button {
   display: flex;
   align-items: center;

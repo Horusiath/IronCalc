@@ -6,6 +6,7 @@ use crate::collab::patch::{
     CfPropKind, DefinedNameBody, DefinedNameId, NamedStyle, NamedStyleId, Patch, PropKind, SheetId,
     SheetPropKind, WorkbookPropKind,
 };
+use crate::collab::presence::{Peer, PresenceConfig, PresenceState};
 use crate::collab::registers::CellRegisters;
 use crate::constants::{COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH};
 use crate::expressions::parser::Parser;
@@ -396,10 +397,11 @@ pub type StableCellAddress = (FractionalKey, FractionalKey);
 
 /// Where one axis of a [`StableRange`] currently sits, as a 1-based closed interval.
 ///
-/// A corner that still resolves keeps its identity. One that does not — deleted, or never in this
-/// index — clamps to where it would now sit: the `lo` corner takes the element that took its place,
-/// the `hi` corner the one just before it. A [`FractionalKey::NULL`] corner is not a position at
-/// all but an open end. `None` means clamping collapsed the span.
+/// A corner that still resolves keeps its identity, a virtual one past the tail included. One that
+/// does not — deleted, or never in this index — clamps to where it would now sit: the `lo` corner
+/// takes the element that took its place, the `hi` corner the one just before it. A
+/// [`FractionalKey::NULL`] corner is not a position at all but an open end. `None` means clamping
+/// collapsed the span.
 pub(crate) fn resolve_axis(
     index: &FractionalIndex,
     span: &Option<(FractionalKey, FractionalKey)>,
@@ -416,12 +418,12 @@ pub(crate) fn resolve_axis(
     let lo_ord = if lo.is_empty() {
         Some(1)
     } else {
-        index.position_of(lo).map(|p| p as i32 + 1)
+        index.position_or_virtual(lo).map(|p| p as i32 + 1)
     };
     let hi_ord = if hi.is_empty() {
         Some(index.len() as i32)
     } else {
-        index.position_of(hi).map(|p| p as i32 + 1)
+        index.position_or_virtual(hi).map(|p| p as i32 + 1)
     };
     match (lo_ord, hi_ord) {
         // Concurrent moves can invert the corners; the rectangle they bound is still the same one.
@@ -562,6 +564,11 @@ pub struct CollabSession {
     /// they were not created yet) it will land here and rebound when an object with relevant name
     /// has been defined.
     pub(crate) unresolved: HashMap<String, HashSet<(SheetId, StableCellAddress)>>,
+    /// Our own presence; never encoded, never undone.
+    pub(crate) presence: PresenceState,
+    /// Peers' presence by session.
+    pub(crate) peers: HashMap<SessionId, Peer>,
+    pub(crate) presence_config: PresenceConfig,
     /// How many commits took the full (structural) `resync_derived` path.
     #[cfg(test)]
     pub(crate) full_resyncs: u64,

@@ -1,6 +1,7 @@
 import type { CellLink, CellStyle, MergedCell, Model } from "@ironcalc/wasm";
 import { columnNameFromNumber } from "@ironcalc/wasm";
 import { getColor } from "../Editor/util";
+import { getPresence } from "../presence";
 import type { Cell } from "../types";
 import type { WorkbookState } from "../workbookState";
 import { CellLinks, type LinkHoverCell } from "./cellLinks";
@@ -36,6 +37,7 @@ export interface CanvasSettings {
     canvas: HTMLCanvasElement;
     cellOutline: HTMLDivElement;
     areaOutline: HTMLDivElement;
+    presence?: HTMLDivElement;
     cellArrayStructure: HTMLDivElement;
     extendToOutline: HTMLDivElement;
     columnGuide: HTMLDivElement;
@@ -95,6 +97,10 @@ export default class WorksheetCanvas {
   editor: HTMLDivElement;
 
   areaOutline: HTMLDivElement;
+
+  private presenceContainer: HTMLDivElement | null;
+
+  private presenceRanges: Map<number, HTMLDivElement>;
 
   cellArrayStructure: HTMLDivElement;
 
@@ -165,6 +171,10 @@ export default class WorksheetCanvas {
     this.cellOutline = options.elements.cellOutline;
     this.cellArrayStructure = options.elements.cellArrayStructure;
     this.areaOutline = options.elements.areaOutline;
+    this.presenceContainer = options.elements.presence ?? null;
+    // A previous canvas may have left its outlines here; this one starts empty.
+    this.presenceContainer?.replaceChildren();
+    this.presenceRanges = new Map();
     this.extendToOutline = options.elements.extendToOutline;
     this.rowGuide = options.elements.rowGuide;
     this.columnGuide = options.elements.columnGuide;
@@ -2230,6 +2240,94 @@ export default class WorksheetCanvas {
     cellOutlineHandle.style.top = `${handleY - handleHeight / 2 - 1}px`;
   }
 
+  // Outlines the ranges collaborators have selected on this sheet. Ranges are
+  // clamped to the visible rows and columns (plus one) so a whole column stays small.
+  private drawPresence(): void {
+    const container = this.presenceContainer;
+    if (!container) {
+      return;
+    }
+    const sheet = this.model.getSelectedSheet();
+    const { topLeftCell, bottomRightCell } = this.getVisibleCells();
+    const frozenRows = this.model.getFrozenRowsCount(sheet);
+    const frozenColumns = this.model.getFrozenColumnsCount(sheet);
+    const drawn = new Set<number>();
+    for (const { session, user, focus } of getPresence(this.model)) {
+      if (!focus || focus.sheet !== sheet) {
+        continue;
+      }
+      const [r1, c1, r2, c2] = focus.range;
+      const rowsVisible =
+        r1 <= bottomRightCell.row &&
+        (r1 <= frozenRows || r2 >= topLeftCell.row);
+      const columnsVisible =
+        c1 <= bottomRightCell.column &&
+        (c1 <= frozenColumns || c2 >= topLeftCell.column);
+      if (!rowsVisible || !columnsVisible) {
+        continue;
+      }
+      const rowStart =
+        r1 <= frozenRows ? r1 : Math.max(r1, topLeftCell.row - 1);
+      const columnStart =
+        c1 <= frozenColumns ? c1 : Math.max(c1, topLeftCell.column - 1);
+      const rowEnd = Math.min(r2, bottomRightCell.row + 1);
+      const columnEnd = Math.min(c2, bottomRightCell.column + 1);
+
+      let outline = this.presenceRanges.get(session);
+      if (!outline) {
+        outline = document.createElement("div");
+        outline.className = "ic-presence-range";
+        const label = document.createElement("div");
+        label.className = "ic-presence-label";
+        outline.appendChild(label);
+        container.appendChild(outline);
+        this.presenceRanges.set(session, outline);
+      }
+      drawn.add(session);
+
+      const [x, y] = this.getCoordinatesByCell(rowStart, columnStart);
+      const [width, height] = this.getAreaDimensions(
+        rowStart,
+        columnStart,
+        rowEnd,
+        columnEnd,
+      );
+      outline.style.left = `${x - 1}px`;
+      outline.style.top = `${y - 1}px`;
+      outline.style.width = `${width + 1}px`;
+      outline.style.height = `${height + 1}px`;
+      // A visible top edge keeps the name tag above it unclipped.
+      outline.style.clip = this.getClipCSS(
+        x - 1,
+        y - 1,
+        width + 1,
+        height + 1,
+        rowStart < topLeftCell.row && rowStart > frozenRows,
+        columnStart < topLeftCell.column && columnStart > frozenColumns,
+      ).replace("rect(0px ", "rect(-24px ");
+      outline.style.borderColor = user.color;
+      const label = outline.firstElementChild as HTMLDivElement;
+      label.textContent = user.name;
+      label.style.backgroundColor = user.color;
+      // No room above the first row or the first scrolled row: hang the tag inside.
+      const inside =
+        rowStart === 1 ||
+        (rowStart > frozenRows && rowStart <= topLeftCell.row);
+      label.style.top = inside ? "0" : "auto";
+      label.style.bottom = inside ? "auto" : "100%";
+      label.style.marginTop = inside ? "2px" : "0";
+      // Keep the tag on screen when the right edge is scrolled out.
+      const overflow = x + width - this.width;
+      label.style.right = overflow > 0 ? `${overflow + 2}px` : "-2px";
+    }
+    for (const [session, outline] of this.presenceRanges) {
+      if (!drawn.has(session)) {
+        outline.remove();
+        this.presenceRanges.delete(session);
+      }
+    }
+  }
+
   private drawCutRange(): void {
     const range = this.workbookState.getCutRange() || null;
     if (!range) {
@@ -2497,6 +2595,7 @@ export default class WorksheetCanvas {
 
     // Overlays drawn on top of everything else
     this.drawCellOutline();
+    this.drawPresence();
     this.drawArrayStructure();
     this.drawCellEditor();
     this.drawExtendToArea();

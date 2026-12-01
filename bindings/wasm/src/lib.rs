@@ -1459,3 +1459,61 @@ impl Model {
         self.model.move_sheet(sheet, new_index).map_err(to_js_error)
     }
 }
+
+/// Collab feature: user presence indicators.
+#[cfg(feature = "collab")]
+#[wasm_bindgen]
+impl Model {
+    #[wasm_bindgen(js_name = "setPresenceUser")]
+    pub fn set_presence_user(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "PresenceUser")] user: JsValue,
+    ) -> Result<(), JsError> {
+        let user = serde_wasm_bindgen::from_value(user).map_err(|e| to_js_error(e.to_string()))?;
+        self.model.set_presence_user(user);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = "setPresencePalette")]
+    pub fn set_presence_palette(&mut self, colors: Vec<String>) {
+        self.model.set_presence_palette(colors);
+    }
+
+    /// Our presence to ship, empty when nothing changed and `force` is off.
+    #[wasm_bindgen(js_name = "flushPresence")]
+    pub fn flush_presence(&mut self, force: bool) -> Vec<u8> {
+        use ironcalc_base::collab::{log::Presence, presence::encode};
+        match self.model.flush_presence(force) {
+            Some(update) => encode(&[update]),
+            None => Vec::new(),
+        }
+    }
+
+    #[wasm_bindgen(js_name = "leavePresence")]
+    pub fn leave_presence(&mut self) -> Vec<u8> {
+        use ironcalc_base::collab::{log::Presence, presence::encode};
+        encode(&[self.model.leave_presence()])
+    }
+
+    #[wasm_bindgen(js_name = "applyPresence")]
+    pub fn apply_presence(&mut self, bytes: &[u8], now_ms: f64) -> Result<(), JsError> {
+        use ironcalc_base::collab::{log::Presence, presence::decode};
+        let updates = decode(bytes).map_err(to_js_error)?;
+        self.model
+            .apply_presence(&updates, now_ms as u64)
+            .map_err(to_js_error)
+    }
+
+    /// Forgets peers silent for longer than `timeout_ms`; returns their sessions.
+    #[wasm_bindgen(js_name = "expirePresence", unchecked_return_type = "number[]")]
+    pub fn expire_presence(&mut self, now_ms: f64, timeout_ms: f64) -> Result<JsValue, JsError> {
+        use ironcalc_base::collab::log::Presence;
+        let dropped = self.model.expire_presence(now_ms as u64, timeout_ms as u64);
+        serde_wasm_bindgen::to_value(&dropped).map_err(|e| to_js_error(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = "getPresence", unchecked_return_type = "PresenceView[]")]
+    pub fn get_presence(&self) -> Result<JsValue, JsError> {
+        serde_wasm_bindgen::to_value(&self.model.presence()).map_err(|e| to_js_error(e.to_string()))
+    }
+}

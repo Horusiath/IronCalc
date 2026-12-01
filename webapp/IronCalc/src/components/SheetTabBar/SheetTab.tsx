@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import ColorPicker from "../ColorPicker/ColorPicker";
 import { isInReferenceMode } from "../Editor/util";
 import { Menu } from "../Menu/Menu";
+import { initials, type PresenceUser } from "../presence";
+import { Tooltip } from "../Tooltip/Tooltip";
 import type { WorkbookState } from "../workbookState";
 import SheetDeleteModal from "./SheetDeleteModal";
 import { SheetTabMenu } from "./SheetTabMenu";
@@ -26,7 +28,11 @@ interface SheetTabProps {
   currentTheme: IronCalcTheme;
   onMoveSheet: (fromIndex: number, toIndex: number) => void;
   model: Model;
+  /** Collaborators looking at this sheet, one per user. */
+  presence: PresenceUser[];
 }
+
+const MAX_AVATARS = 3;
 
 function SheetTab(props: SheetTabProps) {
   const {
@@ -214,6 +220,32 @@ function SheetTab(props: SheetTabProps) {
         ) : (
           <>
             <div className="ic-sheet-tab-name">{name}</div>
+            {props.presence.length > 0 && (
+              <Tooltip
+                title={props.presence.map((user) => user.name).join(", ")}
+              >
+                <div className="ic-sheet-tab-presence">
+                  {props.presence.slice(0, MAX_AVATARS).map((user) => (
+                    <span
+                      key={user.user_id}
+                      className="ic-sheet-tab-avatar"
+                      style={{ borderColor: user.color }}
+                    >
+                      {user.avatar ? (
+                        <img src={user.avatar} alt="" />
+                      ) : (
+                        initials(user.name)
+                      )}
+                    </span>
+                  ))}
+                  {props.presence.length > MAX_AVATARS && (
+                    <span className="ic-sheet-tab-presence-more">
+                      +{props.presence.length - MAX_AVATARS}
+                    </span>
+                  )}
+                </div>
+              </Tooltip>
+            )}
             {props.canEdit && (
               <button
                 ref={menuButtonRef}

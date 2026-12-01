@@ -65,6 +65,7 @@ const Worksheet = forwardRef(
     const spacerElement = useRef<HTMLDivElement>(null);
     const cellOutline = useRef<HTMLDivElement>(null);
     const areaOutline = useRef<HTMLDivElement>(null);
+    const presenceOutlines = useRef<HTMLDivElement>(null);
     const cellArrayStructure = useRef<HTMLDivElement>(null);
     const extendToOutline = useRef<HTMLDivElement>(null);
     const columnResizeGuide = useRef<HTMLDivElement>(null);
@@ -179,6 +180,7 @@ const Worksheet = forwardRef(
           cellOutline: outline,
           cellArrayStructure: arrayStructure,
           areaOutline: area,
+          presence: presenceOutlines.current ?? undefined,
           extendToOutline: extendTo,
           editor: editor,
         },
@@ -567,6 +569,7 @@ const Worksheet = forwardRef(
               canEdit={canEdit}
             />
           </div>
+          <div className="ic-worksheet-presence" ref={presenceOutlines} />
           <div className="ic-worksheet-area-outline" ref={areaOutline} />
           <div
             className="ic-worksheet-extend-to-outline"

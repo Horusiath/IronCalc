@@ -248,7 +248,7 @@ impl FractionalIndex {
     /// the caller emits the keys as a patch and applies that.
     pub fn plan_virtual(&self, through: usize) -> Vec<FractionalKey> {
         let missing = through.saturating_sub(self.len());
-        let from = self.watermark.max(self.implied_watermark());
+        let from = self.virtual_base();
         (1..=missing as u32)
             .map(|i| virtual_key(from + i))
             .collect()
@@ -262,7 +262,7 @@ impl FractionalIndex {
         let run: Vec<FractionalKey> = if at < self.len() {
             self.create_keys(at, count).collect()
         } else {
-            let from = self.watermark.max(self.implied_watermark());
+            let from = self.virtual_base();
             let next = virtual_key(from + keys.len() as u32 + 1);
             let lo: &[u8] = match (keys.last(), self.active.last()) {
                 (Some(key), _) => key.position(),
@@ -291,6 +291,11 @@ impl FractionalIndex {
         let mut buf = [0, 0, 0, 0];
         buf[1..(1 + prefix)].copy_from_slice(&highest[..prefix]);
         u32::from_be_bytes(buf) / 2
+    }
+
+    /// The virtual ordinal the next past-the-tail key continues from.
+    fn virtual_base(&self) -> u32 {
+        self.watermark.max(self.implied_watermark())
     }
 
     /// The identity of every element, in the order they sit in.
@@ -336,6 +341,25 @@ impl FractionalIndex {
             Slot::Active(i) => Some(i),
             Slot::Moved(_) => None,
         }
+    }
+
+    /// The key ordinal `n` (1-based) has, or would get from [Self::plan_virtual]. No side effects.
+    pub fn key_or_virtual(&self, n: usize) -> FractionalKey {
+        self.key(n - 1).cloned().unwrap_or_else(|| {
+            let from = self.virtual_base();
+            virtual_key(from + (n - self.len()) as u32)
+        })
+    }
+
+    /// Inverse of [Self::key_or_virtual], 0-based like [Self::position_of]. `None` for a hidden
+    /// element, a deleted virtual row included.
+    pub fn position_or_virtual(&self, key: &FractionalKey) -> Option<usize> {
+        self.position_of(key).or_else(|| {
+            // The watermark covers every virtual key the index holds, so `v > from` is not in it.
+            let v = virtual_ordinal(key)?;
+            let from = self.virtual_base();
+            (v > from).then(|| self.len() + (v - from) as usize - 1)
+        })
     }
 
     fn find(&self, key: &FractionalKey) -> Option<Slot> {
@@ -447,7 +471,7 @@ impl FractionalIndex {
         let l = self.active.len();
         // Rows past the tail are named rather than built, off the base `plan_virtual` mints from:
         // the caller's own call hands back the very keys this plans over.
-        let from = self.watermark.max(self.implied_watermark());
+        let from = self.virtual_base();
         let eff = l.max(end.max(dest));
         let end = end.min(eff);
         if start == dest || start >= end || dest > eff {
@@ -1538,6 +1562,34 @@ mod test {
         // The run's keys are longer than a virtual one, and the last in the index: the next
         // virtual key still sorts past them, and is the one the run was kept below.
         assert_eq!(fi.plan_virtual(7), [virtual_key(5)]);
+    }
+
+    #[test]
+    fn key_or_virtual_round_trips() {
+        let (mut fi, keys) = tracked(3);
+        fi.insert_keys_at(&fi.plan_insert(3, 2), at(2)); // a session run past v3
+        let len = fi.len();
+        for n in 1..=len + 4 {
+            let key = fi.key_or_virtual(n);
+            if n > len {
+                assert_eq!(fi.plan_virtual(n).last(), Some(&key), "ordinal {n}");
+            } else {
+                assert_eq!(fi.key(n - 1), Some(&key));
+            }
+            assert_eq!(fi.position_or_virtual(&key), Some(n - 1), "ordinal {n}");
+        }
+
+        // A deleted row, virtual or not, resolves to nothing.
+        let past = fi.key_or_virtual(len + 1);
+        fi.insert_key_at(past.clone(), at(3));
+        fi.remove_key_at(&past, at(4));
+        fi.remove_key_at(&keys[1], at(4));
+        assert_eq!(fi.position_or_virtual(&past), None);
+        assert_eq!(fi.position_or_virtual(&keys[1]), None);
+        // Ordinals past the tail skip the deleted virtual row.
+        let next = fi.key_or_virtual(fi.len() + 1);
+        assert_ne!(next, past);
+        assert_eq!(fi.position_or_virtual(&next), Some(fi.len()));
     }
 
     /// A delete is invertible: an insert of the same key stamped past it puts the element back where

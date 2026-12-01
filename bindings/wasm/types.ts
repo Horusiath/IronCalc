@@ -490,6 +490,27 @@ export interface SelectedView {
   left_column: number;
 }
 
+/** Who a collaborator is. `color` falls back to the model's palette. */
+export interface PresenceUser {
+  user_id: string;
+  name: string;
+  avatar?: string;
+  color?: string;
+  /** Opaque host payload, never read by the model. */
+  extra?: string;
+}
+
+/** A peer's presence; only in the collaborative build. */
+export interface PresenceView {
+  session: number;
+  /** `color` is always set. */
+  user: PresenceUser & { color: string };
+  /** Milliseconds since the epoch of the peer's last update. */
+  last_active_ms: number;
+  /** `sheet` is the tab index, `range` is [row1, column1, row2, column2]. */
+  focus?: { sheet: number; range: [number, number, number, number] };
+}
+
 // type ClipboardData = {
 //   [row: number]: {
 //       [column: number]: ClipboardCell;

@@ -7,11 +7,7 @@ mod test_cell;
 mod test_cell_clear_contents;
 mod test_circular_references;
 #[cfg(feature = "collab")]
-mod test_collab_oracle;
-#[cfg(feature = "collab")]
-mod test_collab_presence;
-#[cfg(feature = "collab")]
-mod test_collab_user_model;
+mod collab;
 mod test_column_width;
 mod test_criteria;
 mod test_database;
@@ -79,16 +75,12 @@ mod test_set_user_input;
 mod test_shared_formulas;
 mod test_sheet_markup;
 mod test_sheets;
-#[cfg(all(feature = "collab", not(feature = "collab-test")))]
-pub(crate) mod test_stable_projection;
 mod test_statistical_functions;
 mod test_styles;
 mod test_sumsq;
 mod test_trigonometric;
 mod test_true_false;
 mod test_unary_operators;
-#[cfg(feature = "collab")]
-mod test_user_model_oracle;
 mod test_weekday_arg_order;
 mod test_weekday_return_types;
 mod test_weekday_weeknum_isoweeknum;

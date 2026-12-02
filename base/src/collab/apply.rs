@@ -1753,12 +1753,10 @@ impl CollabModel<'_> {
             Patch::SetSheetProperty {
                 sheet, property, ..
             } => {
-                let Some(i) = self.sheet_index(*sheet) else {
-                    return Ok(());
-                };
+                // Tab order and the authored name outlive the sheet: their registers live in
+                // `meta`, and a receiver that already deleted the sheet still files them, or a
+                // replica that renamed before deleting would hold a different register.
                 if let SheetProperty::Position(position) = property {
-                    // Tab order outlives the sheet, so its guard rides in `sheet_positions` rather
-                    // than the sheet's own registers.
                     if !self
                         .workbook
                         .meta
@@ -1778,6 +1776,9 @@ impl CollabModel<'_> {
                     self.sheet_changed(*sheet);
                     return Ok(());
                 }
+                let Some(i) = self.sheet_index(*sheet) else {
+                    return Ok(());
+                };
                 let registers = &mut self.workbook.worksheets[i].index.registers;
                 if !wins(&mut registers.props, &property.kind(), ts) {
                     return Ok(());

@@ -1,3 +1,5 @@
+#[cfg(feature = "collab")]
+mod collab;
 mod conditional_formatting;
 mod test_actions;
 mod test_arabic_roman;
@@ -6,8 +8,6 @@ mod test_ceiling_floor;
 mod test_cell;
 mod test_cell_clear_contents;
 mod test_circular_references;
-#[cfg(feature = "collab")]
-mod collab;
 mod test_column_width;
 mod test_criteria;
 mod test_database;

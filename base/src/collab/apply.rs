@@ -1978,8 +1978,13 @@ impl CollabModel<'_> {
         };
         let sheet = &mut self.workbook.worksheets[i];
         let Some(value) = value else {
+            // The style is a register of its own: a value tombstone leaves whatever style won it,
+            // or a style that arrived before the tombstone would be lost while one arriving after
+            // it is kept.
+            let s = sheet.authored_style((row, column)).unwrap_or(0);
             sheet.sheet_data.remove_cell(row, column);
             sheet.index.covered.remove(&(row, column));
+            store_style(sheet, (row, column), s);
             return;
         };
         // Interning first: it needs the workbook, the cell needs the sheet.

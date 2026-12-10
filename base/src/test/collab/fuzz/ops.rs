@@ -1,4 +1,5 @@
 use crate::collab::model::Stable;
+use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::utils::number_to_column;
 use crate::UserModel;
 
@@ -56,6 +57,17 @@ pub(crate) enum Op {
     },
     Undo,
     Redo,
+    /// `update_range_style`; a height of `LAST_ROW` or width of `LAST_COLUMN` is a whole column
+    /// or row.
+    SetStyle {
+        sheet: u32,
+        row: i32,
+        col: i32,
+        width: i32,
+        height: i32,
+        path: &'static str,
+        value: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +95,7 @@ pub(crate) struct OpWeights {
     pub rename_sheet: u32,
     pub undo: u32,
     pub redo: u32,
+    pub set_style: u32,
 }
 
 impl Default for OpWeights {
@@ -98,12 +111,13 @@ impl Default for OpWeights {
             rename_sheet: 3,
             undo: 6,
             redo: 3,
+            set_style: 6,
         }
     }
 }
 
 impl OpWeights {
-    fn table(&self) -> [u32; 10] {
+    fn table(&self) -> [u32; 11] {
         [
             self.set_input,
             self.clear,
@@ -115,6 +129,7 @@ impl OpWeights {
             self.rename_sheet,
             self.undo,
             self.redo,
+            self.set_style,
         ]
     }
 }
@@ -146,6 +161,36 @@ const VALUES: &[&str] = &[
 ];
 
 const BAD_FORMULAS: &[&str] = &["=SUM(", "=A1+", "=)(", "=SUM(A1:"];
+
+const STYLES: &[(&str, &str)] = &[
+    ("font.b", "true"),
+    ("font.i", "true"),
+    ("fill.fg_color", "#FFFF00"),
+    ("num_fmt", "0.00%"),
+];
+
+fn set_style(rng: &mut Rng, cfg: &FuzzConfig, sheet: u32, row: i32, col: i32) -> Op {
+    let (path, value) = *STYLES.choose(rng).unwrap();
+    let (row, col, width, height) = match rng.random_range(0..10) {
+        0 => (1, col, 1, LAST_ROW),
+        1 => (row, 1, LAST_COLUMN, 1),
+        _ => (
+            row,
+            col,
+            rng.random_range(1..=(cfg.max_cols - col + 1).min(4)),
+            rng.random_range(1..=(cfg.max_rows - row + 1).min(4)),
+        ),
+    };
+    Op::SetStyle {
+        sheet,
+        row,
+        col,
+        width,
+        height,
+        path,
+        value,
+    }
+}
 
 pub(crate) fn next_op(rng: &mut Rng, cfg: &FuzzConfig, peer: &UserModel<Stable>) -> Op {
     let sheets = peer.get_model().workbook.worksheets.len();
@@ -183,7 +228,8 @@ pub(crate) fn next_op(rng: &mut Rng, cfg: &FuzzConfig, peer: &UserModel<Stable>)
             }),
             8 => peer.can_undo().then_some(Op::Undo),
             9 => peer.can_redo().then_some(Op::Redo),
-            _ => unreachable!("the table has ten families"),
+            10 => Some(set_style(rng, cfg, sheet, row, col)),
+            _ => unreachable!(),
         };
         if let Some(op) = op {
             return op;

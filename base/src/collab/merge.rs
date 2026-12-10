@@ -3,7 +3,7 @@
 use crate::collab::fractional_index::{FractionalIndex, FractionalKey};
 use crate::collab::log::Timestamp;
 use crate::collab::model::{CollabModel, StableCellAddress, StableRange};
-use crate::collab::patch::{Patch, Property};
+use crate::collab::patch::{CellTarget, Patch, Property};
 use crate::expressions::types::Area;
 use crate::merged_cells::{merge_across_ranges, merge_down_ranges};
 use crate::types::{Alignment, Cell, HorizontalAlignment};
@@ -273,7 +273,7 @@ impl CollabModel<'_> {
                 let stored = self.cell_style_at(i, &at).unwrap_or_default();
                 patches.push(Patch::SetCellStyle {
                     sheet: id,
-                    at,
+                    at: CellTarget::Cell(at),
                     props: Property::all(&style),
                     ts: None,
                     prev: Property::all(&stored),

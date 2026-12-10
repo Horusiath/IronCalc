@@ -104,7 +104,10 @@ use crate::collab::hlc::Hlc;
 use crate::collab::varint::{
     read_ivarint, read_uvarint, uvarint_len, write_ivarint, write_uvarint, VarintError,
 };
+use bitcode::__private::{Buffer, Decoder, Encoder, View};
+use bitcode::{Decode, Encode};
 use std::fmt;
+use std::num::NonZeroUsize;
 
 /// Version written at the head of an encoded index. Bump it for any change to the layout above.
 pub const FORMAT_VERSION: u8 = 1;
@@ -243,7 +246,7 @@ pub fn encode_entries(entries: &[Entry], out: &mut Vec<u8>) -> Result<(), CodecE
     if entries.is_empty() {
         return Ok(());
     }
-    write_key_column(out, entries);
+    write_key_column(out, entries, |e| &e.key);
     write_stamp_column(out, entries, |e| e.moved_at)?;
     write_stamp_column(out, entries, |e| e.removed_at)?;
     write_stamp_column(out, entries, |e| e.touched_at)?;
@@ -302,12 +305,89 @@ fn check_strictly_increasing(entries: &[Entry]) -> Result<(), CodecError> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// `key`: a position sub-column, then a session sub-column
+// Key lists: `count:uvarint ++ if count > 0 { key_positions ++ sessions }`, in any order
 // ---------------------------------------------------------------------------------------------
 
-fn write_key_column(out: &mut Vec<u8>, entries: &[Entry]) {
-    write_key_positions(out, entries);
-    write_session_column(out, entries.iter().map(|e| session_of(&e.key)));
+/// Appends `keys` to `out` with the `key` column layout. Order is kept; duplicates are allowed.
+pub fn encode_keys(keys: &[FractionalKey], out: &mut Vec<u8>) -> Result<(), CodecError> {
+    if let Some(k) = keys.iter().find(|k| k.len() < SESSION_SUFFIX_LEN) {
+        return Err(CodecError::MalformedKey { len: k.len() });
+    }
+    write_uvarint(out, keys.len() as u64);
+    if !keys.is_empty() {
+        write_key_column(out, keys, |k| k);
+    }
+    Ok(())
+}
+
+/// Reads what [`encode_keys`] wrote, advancing `input` past the bytes consumed.
+pub fn decode_keys(input: &mut &[u8]) -> Result<Vec<FractionalKey>, CodecError> {
+    let count = read_uvarint(input)? as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    read_key_column(input, count)
+}
+
+/// Row or column keys a patch names, coded with [`encode_keys`].
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct KeyList(pub Vec<FractionalKey>);
+
+#[derive(Default)]
+pub struct KeyListEncoder(<[u8] as Encode>::Encoder);
+
+impl Buffer for KeyListEncoder {
+    fn collect_into(&mut self, out: &mut Vec<u8>) {
+        self.0.collect_into(out);
+    }
+
+    fn reserve(&mut self, additional: NonZeroUsize) {
+        self.0.reserve(additional);
+    }
+}
+
+impl Encoder<KeyList> for KeyListEncoder {
+    #[inline]
+    #[allow(clippy::expect_used)]
+    fn encode(&mut self, t: &KeyList) {
+        let mut bytes = Vec::new();
+        encode_keys(&t.0, &mut bytes).expect("key list holds a malformed key");
+        Encoder::<[u8]>::encode(&mut self.0, &bytes);
+    }
+}
+
+impl Encode for KeyList {
+    type Encoder = KeyListEncoder;
+}
+
+#[derive(Default)]
+pub struct KeyListDecoder<'a>(<Vec<u8> as Decode<'a>>::Decoder);
+
+impl<'a> View<'a> for KeyListDecoder<'a> {
+    fn populate(&mut self, input: &mut &'a [u8], length: usize) -> bitcode::__private::Result<()> {
+        self.0.populate(input, length)
+    }
+}
+
+impl<'a> Decoder<'a, KeyList> for KeyListDecoder<'a> {
+    #[inline]
+    #[allow(clippy::expect_used)]
+    fn decode(&mut self) -> KeyList {
+        let bytes: Vec<u8> = self.0.decode();
+        let mut input = bytes.as_slice();
+        let keys = decode_keys(&mut input).expect("malformed bitcode payload");
+        assert!(input.is_empty(), "malformed bitcode payload");
+        KeyList(keys)
+    }
+}
+
+impl<'a> Decode<'a> for KeyList {
+    type Decoder = KeyListDecoder<'a>;
+}
+
+fn write_key_column<T>(out: &mut Vec<u8>, items: &[T], key: impl Fn(&T) -> &FractionalKey + Copy) {
+    write_key_positions(out, items, key);
+    write_session_column(out, items.iter().map(|e| session_of(key(e))));
 }
 
 fn read_key_column(input: &mut &[u8], count: usize) -> Result<Vec<FractionalKey>, CodecError> {
@@ -320,13 +400,17 @@ fn read_key_column(input: &mut &[u8], count: usize) -> Result<Vec<FractionalKey>
         .collect()
 }
 
-fn write_key_positions(out: &mut Vec<u8>, entries: &[Entry]) {
+fn write_key_positions<T>(
+    out: &mut Vec<u8>,
+    entries: &[T],
+    key_fn: impl Fn(&T) -> &FractionalKey + Copy,
+) {
     // A run replays a step from the position before it, so the column always opens with a literal —
     // `previous` is `None` only at index 0.
     let mut previous: Option<&[u8]> = None;
     let mut i = 0;
     while i < entries.len() {
-        let position = position_of(&entries[i].key);
+        let position = position_of(key_fn(&entries[i]));
         let Some(delta) = previous.and_then(|p| be_delta(p, position)) else {
             write_position_literal(out, position);
             previous = Some(position);
@@ -337,18 +421,18 @@ fn write_key_positions(out: &mut Vec<u8>, entries: &[Entry]) {
         // Spend the marker only when it does not cost more than the literals it replaces: a
         // single-entry run beats a three-byte position but loses to a one-byte one. Every member of
         // a run shares one length, since `be_delta` only pairs positions of equal width.
-        let run = run_length(entries, i, delta);
+        let run = run_length(entries, i, delta, key_fn);
         if run_cost(delta, run) <= literal_cost(position.len(), run) {
             write_uvarint(out, RUN_MARKER);
             write_uvarint(out, delta);
             write_uvarint(out, run);
         } else {
             for e in &entries[i..i + run as usize] {
-                write_position_literal(out, position_of(&e.key));
+                write_position_literal(out, position_of(key_fn(e)));
             }
         }
         i += run as usize;
-        previous = Some(position_of(&entries[i - 1].key));
+        previous = Some(position_of(key_fn(&entries[i - 1])));
     }
 }
 
@@ -373,12 +457,17 @@ fn read_key_positions(input: &mut &[u8], count: usize) -> Result<Vec<KeyBuf>, Co
 }
 
 /// How many entries from `start` a run of constant `delta` covers, the one at `start` included.
-fn run_length(entries: &[Entry], start: usize, delta: u64) -> u64 {
+fn run_length<T>(
+    entries: &[T],
+    start: usize,
+    delta: u64,
+    key_fn: impl Fn(&T) -> &FractionalKey,
+) -> u64 {
     let mut run = 1;
     while let (Some(previous), Some(next)) =
         (entries.get(start + run - 1), entries.get(start + run))
     {
-        if be_delta(position_of(&previous.key), position_of(&next.key)) != Some(delta) {
+        if be_delta(position_of(key_fn(previous)), position_of(key_fn(next))) != Some(delta) {
             break;
         }
         run += 1;
@@ -692,7 +781,7 @@ fn be_u64(bytes: &[u8]) -> u64 {
 mod test {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::collab::fractional_index::FractionalIndex;
+    use crate::collab::fractional_index::{virtual_key, FractionalIndex};
 
     /// A key as the index mints them: a position with a four-byte session glued on.
     fn key(position: &[u8], session: u8) -> FractionalKey {
@@ -956,10 +1045,6 @@ mod test {
         assert_eq!(second, vec![entry(&[0x02], 1, Hlc::new(6))]);
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Malformed input
-    // -----------------------------------------------------------------------------------------
-
     /// Truncating a valid payload anywhere must be an error, never a panic and never a short read
     /// that looks like success.
     #[test]
@@ -1141,9 +1226,58 @@ mod test {
         );
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Position arithmetic
-    // -----------------------------------------------------------------------------------------
+    fn roundtrip_keys(keys: &[FractionalKey]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        encode_keys(keys, &mut encoded).unwrap();
+        let mut cursor = encoded.as_slice();
+        // cursor gets consumed in-place
+        let decoded = decode_keys(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
+        assert_eq!(decoded, keys);
+        let list = KeyList(keys.to_vec());
+        assert_eq!(
+            bitcode::decode::<KeyList>(&bitcode::encode(&list)).unwrap(),
+            list
+        );
+        encoded
+    }
+
+    #[test]
+    fn key_lists_roundtrip() {
+        assert_eq!(roundtrip_keys(&[]), [0]);
+        let minted: Vec<FractionalKey> = FractionalIndex::new(vec![], vec![], [b'a', 0, 0, 0])
+            .create_keys(0, 5_000)
+            .collect();
+        // thousands of keys should be compressed using same technique as fractional index
+        assert!(roundtrip_keys(&minted).len() < 32);
+        let imported: Vec<FractionalKey> = (1..=10_000).map(virtual_key).collect();
+        assert!(roundtrip_keys(&imported).len() < 32);
+        // Mixed sessions, duplicates and a descending stretch.
+        let mut mixed = vec![key(&[0x10], 1), key(&[0x10], 2), key(&[0x10], 2)];
+        mixed.extend(imported[..50].iter().rev().cloned());
+        mixed.extend(minted[..50].iter().cloned());
+        mixed.push(key(&[0x01, 0x02], 3));
+        roundtrip_keys(&mixed);
+    }
+
+    #[test]
+    fn key_lists_reject_malformed_input() {
+        let mut out = Vec::new();
+        assert_eq!(
+            encode_keys(&[FractionalKey::from([1u8].as_slice())], &mut out),
+            Err(CodecError::MalformedKey { len: 1 })
+        );
+        let mut encoded = Vec::new();
+        encode_keys(&(1..=8).map(virtual_key).collect::<Vec<_>>(), &mut encoded).unwrap();
+        for len in 0..encoded.len() {
+            assert!(decode_keys(&mut &encoded[..len]).is_err());
+        }
+        // A run opening the column.
+        assert_eq!(
+            decode_keys(&mut [1, 0, 1, 1].as_slice()),
+            Err(CodecError::RunWithoutPredecessor)
+        );
+    }
 
     #[test]
     fn be_delta_pairs_only_positions_it_can_step_between() {

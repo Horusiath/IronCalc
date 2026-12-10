@@ -22,11 +22,11 @@ use crate::collab::model::{
 };
 use crate::collab::naming::{defined_name_id, stable_id};
 use crate::collab::patch::{
-    CellInput, CfProperty, ColState, ColumnSnapshot, ConditionalFormatState, DefinedNameBody,
-    DefinedNameId, DefinedNameProperty, NamedStyle, NamedStyleId, NamedStyleProperty, Patch,
-    PropKind, Property, RowSnapshot, RowState, SeedCell, SeedValue, SheetContent, SheetId,
-    SheetIndexSeed, SheetPropKind, SheetProperty, SheetRestore, StableCfRule, WorkbookPropKind,
-    WorkbookProperty,
+    group_cell_styles, CellInput, CellTarget, CfProperty, ColState, ColumnSnapshot,
+    ConditionalFormatState, DefinedNameBody, DefinedNameId, DefinedNameProperty, NamedStyle,
+    NamedStyleId, NamedStyleProperty, Patch, PropKind, Property, RowSnapshot, RowState, SeedCell,
+    SeedValue, SheetContent, SheetId, SheetIndexSeed, SheetPropKind, SheetProperty, SheetRestore,
+    StableCfRule, StyleWrite, WorkbookPropKind, WorkbookProperty,
 };
 use crate::constants::{
     COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, LAST_COLUMN, LAST_ROW,
@@ -618,15 +618,26 @@ impl CollabModel<'_> {
         at: StableCellAddress,
         style: &Style,
     ) -> Option<Patch> {
-        let own = self.cell_style_at(i, &at).unwrap_or_default();
-        let (props, prev) = Property::diff(&own, style);
-        (!props.is_empty()).then(|| Patch::SetCellStyle {
+        let (props, prev) = self.style_diff(i, &at, style)?;
+        Some(Patch::SetCellStyle {
             sheet: id,
-            at,
+            at: CellTarget::Cell(at),
             props,
             ts: None,
             prev,
         })
+    }
+
+    /// The `(props, prev)` of [`Self::style_patch`], `None` when nothing differs.
+    fn style_diff(
+        &self,
+        i: usize,
+        at: &StableCellAddress,
+        style: &Style,
+    ) -> Option<(Vec<Property>, Vec<Property>)> {
+        let own = self.cell_style_at(i, at).unwrap_or_default();
+        let (props, prev) = Property::diff(&own, style);
+        (!props.is_empty()).then_some((props, prev))
     }
 
     /// The patches clearing the cell at `at`: the value tombstone, and the style either written
@@ -678,7 +689,7 @@ impl CollabModel<'_> {
             },
             Patch::SetCellStyle {
                 sheet: id,
-                at: at.clone(),
+                at: CellTarget::Cell(at.clone()),
                 props,
                 ts: None,
                 prev: prev_props,
@@ -1394,7 +1405,7 @@ impl CollabModel<'_> {
             }
             patches.push(Patch::SetCellStyle {
                 sheet: id,
-                at,
+                at: CellTarget::Cell(at),
                 props,
                 ts: None,
                 prev,
@@ -1406,21 +1417,22 @@ impl CollabModel<'_> {
         Ok(())
     }
 
-    /// The patch styling the cell at `at` with `style_path` = `value`, applied on top of the style
-    /// the cell reads with today. A cell already storing the resulting style gets no patch.
+    /// The write styling the cell at `at` with `style_path` = `value`, applied on top of the style
+    /// the cell reads with today. A cell already storing the resulting style gets no write.
     fn style_cell_write(
         &self,
         i: usize,
-        id: SheetId,
         at: StableCellAddress,
         cell: (i32, i32),
         style: (&str, &str),
-        writes: &mut Vec<Patch>,
+        writes: &mut Vec<StyleWrite>,
     ) -> Result<(), String> {
         let (row, column) = cell;
         let old = self.get_style_for_cell(i as u32, row, column)?;
         let new = update_style(&old, style.0, style.1)?;
-        writes.extend(self.style_patch(i, id, at, &new));
+        if let Some((props, prev)) = self.style_diff(i, &at, &new) {
+            writes.push((at, props, prev));
+        }
         Ok(())
     }
 
@@ -1435,6 +1447,7 @@ impl CollabModel<'_> {
         // Keys that have to exist first, kept apart from the writes so a no-op mints nothing.
         let mut mints = Vec::new();
         let mut writes = Vec::new();
+        let mut cells = Vec::new();
         let entire_column = area.row == 1 && area.height == LAST_ROW;
         let entire_row = area.column == 1 && area.width == LAST_COLUMN;
         if entire_column {
@@ -1475,14 +1488,7 @@ impl CollabModel<'_> {
                         continue;
                     };
                     let at = (row_key, col_key.clone());
-                    self.style_cell_write(
-                        i,
-                        id,
-                        at,
-                        (row, column),
-                        (style_path, value),
-                        &mut writes,
-                    )?;
+                    self.style_cell_write(i, at, (row, column), (style_path, value), &mut cells)?;
                 }
             }
         } else if entire_row {
@@ -1511,16 +1517,9 @@ impl CollabModel<'_> {
                         continue;
                     };
                     let at = (row_key.clone(), col_key);
-                    self.style_cell_write(
-                        i,
-                        id,
-                        at,
-                        (row, column),
-                        (style_path, value),
-                        &mut writes,
-                    )?;
+                    self.style_cell_write(i, at, (row, column), (style_path, value), &mut cells)?;
                 }
-                // The row's own style goes last, as upstream does.
+                // The row's own style, emitted ahead of the packed cell writes.
                 let old = self.row_own_style(i, &row_key);
                 let new = update_style(&old, style_path, value)?;
                 let (props, prev) = Property::diff(&old, &new);
@@ -1542,12 +1541,13 @@ impl CollabModel<'_> {
                 for (c, col_key) in cols.iter().enumerate() {
                     let cell = (area.row + r as i32, area.column + c as i32);
                     let at = (row_key.clone(), col_key.clone());
-                    self.style_cell_write(i, id, at, cell, (style_path, value), &mut writes)?;
+                    self.style_cell_write(i, at, cell, (style_path, value), &mut cells)?;
                 }
             }
         }
-        if !writes.is_empty() {
+        if !writes.is_empty() || !cells.is_empty() {
             mints.extend(writes);
+            mints.extend(group_cell_styles(id, cells));
             self.commit_local(mints);
         }
         Ok(())
@@ -1615,7 +1615,7 @@ impl CollabModel<'_> {
         }
         patches.push(Patch::SetCellStyle {
             sheet: id,
-            at,
+            at: CellTarget::Cell(at),
             props,
             ts: None,
             prev,
@@ -3692,6 +3692,8 @@ pub(crate) const UNSUPPORTED: &str = "unsupported in collab mode";
 mod test {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+    use crate::collab::codec::KeyList;
+    use crate::collab::fractional_index::virtual_key;
     use crate::collab::log::{SessionId, Snapshot};
     use crate::collab::patch::invert_patches;
     use crate::types::MergedCell;
@@ -5373,6 +5375,158 @@ mod test {
     /// How many patches of one kind a commit carries.
     fn count(commit: &Commit, kind: fn(&Patch) -> bool) -> usize {
         commit.patches.iter().filter(|p| kind(p)).count()
+    }
+
+    fn style_targets(commit: &Commit) -> Vec<&CellTarget> {
+        (commit.patches.iter())
+            .filter_map(|p| match p {
+                Patch::SetCellStyle { at, .. } => Some(at),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn range_style_emits_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        let percent = Style {
+            num_fmt: "0%".to_string(),
+            ..Default::default()
+        };
+        a.set_cell_style(0, 1, 1, &percent).unwrap();
+        let setup = a.flush();
+        let before = projection(&a);
+
+        a.update_range_style(&area(1, 1, 5, 100), "num_fmt", "0.00")
+            .unwrap();
+        let commits = a.flush();
+        // A1's `prev` differs, so it is a group of its own; column A then holds rows 2..=100 only.
+        let targets = style_targets(&commits[0]);
+        let shapes: Vec<(bool, usize)> = (targets.iter())
+            .map(|t| (matches!(t, CellTarget::Block(..)), t.len()))
+            .collect();
+        assert_eq!(shapes, [(false, 1), (true, 400), (true, 99)]);
+        for (row, column) in [(1, 1), (2, 1), (100, 5)] {
+            let style = a.get_style_for_cell(0, row, column).unwrap();
+            assert_eq!(style.num_fmt, "0.00");
+        }
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &setup);
+        deliver(&mut b, 1, &commits);
+        assert_eq!(b.workbook, a.workbook);
+
+        // Undo restores every cell; redo reapplies.
+        let bold = projection(&a);
+        let undo = invert_patches(&commits[0].patches);
+        a.commit_local(undo.clone());
+        assert_eq!(projection(&a), before);
+        a.commit_local(invert_patches(&undo));
+        assert_eq!(projection(&a), bold);
+
+        a.update_range_style(&area(7, 7, 1, 1), "font.i", "true")
+            .unwrap();
+        let commits = a.flush();
+        assert!(matches!(
+            style_targets(commits.last().unwrap()).as_slice(),
+            [CellTarget::Cell(_)]
+        ));
+    }
+
+    #[test]
+    fn range_style_block_skips_concurrent_insert() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 10, 1, "x".to_string()).unwrap();
+        let setup = a.flush();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &setup);
+
+        a.update_range_style(&area(1, 1, 1, 10), "font.b", "true")
+            .unwrap();
+        b.insert_rows(0, 6, 1).unwrap();
+        exchange(&mut a, &mut b);
+        for row in 1..=11 {
+            let bold = a.get_style_for_cell(0, row, 1).unwrap().font.b;
+            assert_eq!(bold, row != 6, "row {row}");
+        }
+    }
+
+    #[test]
+    fn undo_delete_restores_styles_as_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.update_range_style(&area(2, 1, 4, 5), "font.b", "true")
+            .unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+        let before = projection(&a);
+
+        for delete_rows in [true, false] {
+            if delete_rows {
+                a.delete_rows(0, 2, 5).unwrap();
+            } else {
+                a.delete_columns(0, 2, 1).unwrap();
+            }
+            let delete = a.flush();
+            let undo = invert_patches(&delete[0].patches);
+            let targets: Vec<&CellTarget> = (undo.iter())
+                .filter_map(|p| match p {
+                    Patch::SetCellStyle { at, .. } => Some(at),
+                    _ => None,
+                })
+                .collect();
+            let cells: usize = targets.iter().map(|t| t.len()).sum();
+            assert_eq!(cells, if delete_rows { 20 } else { 5 });
+            assert!(targets.iter().all(|t| matches!(t, CellTarget::Block(..))));
+            assert!(targets.len() < 3, "{} patches", targets.len());
+            a.commit_local(undo);
+            assert_eq!(projection(&a), before);
+            deliver(&mut b, 1, &delete);
+            deliver(&mut b, 1, &a.flush());
+            assert_eq!(b.workbook, a.workbook);
+        }
+    }
+
+    #[test]
+    fn style_block_matches_cell_patches_over_deleted_row() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 5, 2, "x".to_string()).unwrap();
+        a.delete_rows(0, 3, 1).unwrap();
+        let setup = a.flush();
+        let sheet = a.workbook.worksheets[0].sheet_id;
+        let rows: Vec<FractionalKey> = (1..=5).map(virtual_key).collect();
+        let cols: Vec<FractionalKey> = (1..=2).map(virtual_key).collect();
+        let props = vec![Property::FontBold(true)];
+        let patch = |at| Patch::SetCellStyle {
+            sheet,
+            at,
+            props: props.clone(),
+            ts: None,
+            prev: Vec::new(),
+        };
+        let block = vec![patch(CellTarget::Block(
+            KeyList(rows.clone()),
+            KeyList(cols.clone()),
+        ))];
+        let cells: Vec<Patch> = (rows.iter())
+            .flat_map(|r| cols.iter().map(|c| (r.clone(), c.clone())))
+            .map(|at| patch(CellTarget::Cell(at)))
+            .collect();
+        let hlc = Hlc::now();
+        let mut replicas = Vec::new();
+        for patches in [block, cells] {
+            let mut model = CollabModel::new(2);
+            deliver(&mut model, 1, &setup);
+            model.apply_batch(&[Commit::new(3, hlc, patches)]).unwrap();
+            replicas.push(model);
+        }
+        assert_eq!(replicas[0].workbook, replicas[1].workbook);
+        // The newer write brought row 3 back, and with it B5 to row 5.
+        assert!(replicas[0].get_style_for_cell(0, 3, 1).unwrap().font.b);
+        let value = replicas[0].get_formatted_cell_value(0, 5, 2);
+        assert_eq!(value, Ok("x".to_string()));
     }
 
     #[test]

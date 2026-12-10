@@ -907,6 +907,59 @@ impl CollabModel<'_> {
         Some((xf_id, definition, inherited))
     }
 
+    /// One cell of a [`Patch::SetCellStyle`]. `overlays` caches authored → resulting style
+    /// index for writes where every prop won.
+    fn apply_cell_style(
+        &mut self,
+        i: usize,
+        at: &StableCellAddress,
+        props: &[Property],
+        ts: &Timestamp,
+        overlays: &mut HashMap<i32, i32>,
+    ) {
+        let sheet = &mut self.workbook.worksheets[i];
+        let dead = touch_cell(sheet, at, ts.hlc);
+        // A dead or hidden write leaves no guard: a delete zeroes the guards it dominates.
+        let Some(row) = sheet.guard_row(at).filter(|_| !dead) else {
+            return;
+        };
+        let index = &mut self.workbook.worksheets[i].index;
+        let won = (index.registers.cells).winning_styles(&at.1, row, props, ts);
+        if won.is_empty() {
+            return;
+        }
+        let reference = won.iter().find_map(|p| match p {
+            Property::StyleRef(id) => Some(*id),
+            _ => None,
+        });
+        match reference {
+            Some(Some(id)) => {
+                index.parents.insert(at.clone(), id);
+            }
+            Some(None) => {
+                index.parents.remove(at);
+            }
+            None => {}
+        }
+        let parented = reference.is_some() || index.parents.contains_key(at);
+        let sheet = &mut self.workbook.worksheets[i];
+        let Some(position) = sheet.ordinal(at) else {
+            return;
+        };
+        let own = sheet.authored_style(position).unwrap_or(0);
+        let s = if won.len() == props.len() {
+            *(overlays.entry(own)).or_insert_with(|| overlay(&mut self.workbook.styles, own, &won))
+        } else {
+            overlay(&mut self.workbook.styles, own, &won)
+        };
+        // Nothing left for the cell to hold, so it goes too.
+        store_style(sheet, position, s);
+        // Whatever just won may have changed what the cell inherits and what it owns.
+        if parented {
+            self.derive_cell(i, at);
+        }
+    }
+
     /// Recomputes cell `at`'s look from its named style: the one place a parent reaches a cell.
     fn derive_cell(&mut self, sheet_idx: usize, at: &StableCellAddress) {
         let sheet = &self.workbook.worksheets[sheet_idx];
@@ -1332,45 +1385,9 @@ impl CollabModel<'_> {
                     return Ok(());
                 };
                 let ts = at_ts.as_ref().unwrap_or(ts);
-                let sheet = &mut self.workbook.worksheets[i];
-                let dead = touch_cell(sheet, at, ts.hlc);
-                // A dead or hidden write leaves no guard: a delete zeroes the guards it dominates.
-                let Some(row) = sheet.guard_row(at).filter(|_| !dead) else {
-                    return Ok(());
-                };
-                let index = &mut self.workbook.worksheets[i].index;
-                let won = (index.registers.cells).winning_styles(&at.1, row, props, ts);
-                if won.is_empty() {
-                    return Ok(());
-                }
-                let reference = won.iter().find_map(|p| match p {
-                    Property::StyleRef(id) => Some(*id),
-                    _ => None,
-                });
-                match reference {
-                    Some(Some(id)) => {
-                        index.parents.insert(at.clone(), id);
-                    }
-                    Some(None) => {
-                        index.parents.remove(at);
-                    }
-                    None => {}
-                }
-                let parented = reference.is_some() || index.parents.contains_key(at);
-                let sheet = &mut self.workbook.worksheets[i];
-                let Some(position) = sheet.ordinal(at) else {
-                    return Ok(());
-                };
-                let s = overlay(
-                    &mut self.workbook.styles,
-                    sheet.authored_style(position).unwrap_or(0),
-                    &won,
-                );
-                // Nothing left for the cell to hold, so it goes too.
-                store_style(sheet, position, s);
-                // Whatever just won may have changed what the cell inherits and what it owns.
-                if parented {
-                    self.derive_cell(i, at);
+                let mut overlays = HashMap::new();
+                for at in at.cells() {
+                    self.apply_cell_style(i, &at, props, ts, &mut overlays);
                 }
             }
             Patch::InsertRows { sheet, keys } => {
@@ -2383,6 +2400,7 @@ mod test {
     use crate::cf_types::CfRule;
     use crate::collab::model::CommentBody;
     use crate::collab::model::StableRange;
+    use crate::collab::patch::CellTarget;
     use crate::collab::patch::DefinedNameBody;
     use crate::constants::{COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH};
     use crate::types::{Color, RangeRef, Theme};
@@ -2596,7 +2614,7 @@ mod test {
             vec![
                 Patch::SetCellStyle {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     props: vec![Property::QuotePrefix(true)],
                     ts: None,
                     prev: Vec::new(),
@@ -3198,7 +3216,7 @@ mod test {
                 },
                 Patch::SetCellStyle {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     props: vec![Property::QuotePrefix(true)],
                     ts: None,
                     prev: Vec::new(),

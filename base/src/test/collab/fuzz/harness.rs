@@ -3,9 +3,9 @@ use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::collab::log::Commit;
-use crate::collab::model::{CollabModel, Stable};
+use crate::collab::model::{ColSpan, CollabModel, Stable};
 use crate::expressions::types::Area;
-use crate::types::Workbook;
+use crate::types::{Col, Row, Style, Workbook, Worksheet};
 use crate::UserModel;
 use rand::{RngExt, SeedableRng};
 
@@ -132,6 +132,15 @@ fn apply_op(model: &mut UserModel<Stable>, op: &Op) {
         Op::RenameSheet { sheet, name } => model.rename_sheet(*sheet, name),
         Op::Undo => model.undo(),
         Op::Redo => model.redo(),
+        Op::SetStyle {
+            sheet,
+            row,
+            col,
+            width,
+            height,
+            path,
+            value,
+        } => model.update_range_style(&area(*sheet, *row, *col, *width, *height), path, value),
     };
 }
 
@@ -209,6 +218,11 @@ fn check_fresh_replay(peers: &Peers) -> Result<(), String> {
     })
 }
 
+/// What a replica-local style index means.
+fn style_of(m: &CollabModel, s: i32) -> Option<Style> {
+    m.workbook.styles.get_style(s).ok()
+}
+
 /// `Debug` of both sides when they differ, cut short: a register can print for pages.
 fn field<T: PartialEq + Debug>(label: &str, a: &T, b: &T) -> Option<String> {
     let cut = |v: &T| {
@@ -221,18 +235,6 @@ fn field<T: PartialEq + Debug>(label: &str, a: &T, b: &T) -> Option<String> {
     (a != b).then(|| format!("{label}: a = {} b = {}", cut(a), cut(b)))
 }
 
-/// What convergence means here, and the first place two replicas break it; `None` when they agree.
-///
-/// Compared: every materialized cell as a user reads it (formatted value, formula text, resolved
-/// style), and every piece of replicated state field by field: sheet identity and properties,
-/// the row and column indexes, the registers, hidden rows, column spans, merges, comments, links,
-/// conditional formats, row and column records, and the workbook's `meta` and defined names.
-///
-/// Deliberately not compared: the interning tables. `shared_strings`, each sheet's
-/// `shared_formulas` with `index.formulas`, and `styles` are replica-local: they append in arrival
-/// order, and a write that lost its race or landed on a sheet the receiver had deleted is interned
-/// on one side only. The cells that point into them are compared resolved instead, which also
-/// covers the derived `referenced_by`, `names_referenced_by` and `unbound` sets.
 fn differences(a: &CollabModel, b: &CollabModel) -> Option<String> {
     let (wa, wb) = (&a.workbook, &b.workbook);
     if wa.worksheets.len() != wb.worksheets.len() {
@@ -274,20 +276,45 @@ fn differences(a: &CollabModel, b: &CollabModel) -> Option<String> {
             })
             .or_else(|| field(&f("index.parents"), &x.index.parents, &y.index.parents))
             .or_else(|| {
-                field(
-                    &f("index.hidden_rows"),
-                    &x.index.hidden_rows,
-                    &y.index.hidden_rows,
-                )
+                let hidden = |m: &CollabModel, w: &Worksheet<Stable>| {
+                    let mut v: Vec<_> = (w.index.hidden_rows.iter())
+                        .map(|(k, r)| (k.clone(), Row { s: 0, ..r.clone() }, style_of(m, r.s)))
+                        .collect();
+                    v.sort_by(|p, q| p.0.cmp(&q.0));
+                    v
+                };
+                field(&f("index.hidden_rows"), &hidden(a, x), &hidden(b, y))
             })
-            .or_else(|| field(&f("index.covered"), &x.index.covered, &y.index.covered))
+            .or_else(|| {
+                let covered = |m: &CollabModel, w: &Worksheet<Stable>| {
+                    let mut v: Vec<_> = (w.index.covered.iter())
+                        .map(|(at, s)| (*at, style_of(m, *s)))
+                        .collect();
+                    v.sort_by_key(|p| p.0);
+                    v
+                };
+                field(&f("index.covered"), &covered(a, x), &covered(b, y))
+            })
             .or_else(|| field(&f("index.merges"), &x.index.merges, &y.index.merges))
             .or_else(|| {
-                field(
-                    &f("index.col_spans"),
-                    &x.index.col_spans,
-                    &y.index.col_spans,
-                )
+                let spans = |m: &CollabModel, w: &Worksheet<Stable>| {
+                    let mut v: Vec<_> = (w.index.col_spans.iter())
+                        .map(|(k, c)| {
+                            let style = c.style.and_then(|s| style_of(m, s));
+                            (
+                                k.clone(),
+                                ColSpan {
+                                    style: None,
+                                    ..c.clone()
+                                },
+                                style,
+                            )
+                        })
+                        .collect();
+                    v.sort_by(|p, q| p.0.cmp(&q.0));
+                    v
+                };
+                field(&f("index.col_spans"), &spans(a, x), &spans(b, y))
             })
             .or_else(|| field(&f("index.comments"), &x.index.comments, &y.index.comments))
             .or_else(|| field(&f("index.links"), &x.index.links, &y.index.links))
@@ -298,8 +325,31 @@ fn differences(a: &CollabModel, b: &CollabModel) -> Option<String> {
                     &y.index.cf_ranges,
                 )
             })
-            .or_else(|| field(&f("rows"), &x.rows, &y.rows))
-            .or_else(|| field(&f("cols"), &x.cols, &y.cols))
+            .or_else(|| {
+                let rows = |m: &CollabModel, w: &Worksheet<Stable>| -> Vec<_> {
+                    (w.rows.iter())
+                        .map(|r| (Row { s: 0, ..r.clone() }, style_of(m, r.s)))
+                        .collect()
+                };
+                field(&f("rows"), &rows(a, x), &rows(b, y))
+            })
+            .or_else(|| {
+                let cols = |m: &CollabModel, w: &Worksheet<Stable>| -> Vec<_> {
+                    (w.cols.iter())
+                        .map(|c| {
+                            let style = c.style.and_then(|s| style_of(m, s));
+                            (
+                                Col {
+                                    style: None,
+                                    ..c.clone()
+                                },
+                                style,
+                            )
+                        })
+                        .collect()
+                };
+                field(&f("cols"), &cols(a, x), &cols(b, y))
+            })
             .or_else(|| field(&f("merged_cells"), &x.merged_cells, &y.merged_cells))
             .or_else(|| field(&f("comments"), &x.comments, &y.comments))
             .or_else(|| field(&f("links"), &x.links, &y.links))

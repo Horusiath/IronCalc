@@ -36,11 +36,12 @@
 //! encodes an enum variant as its *index*, so [`Patch`] variants and the property enums below may
 //! only ever be **appended** — reordering or removing one silently reinterprets older payloads.
 //!
-//! Caveat: a malformed [`FractionalKey`] or
+//! Caveat: a malformed [`FractionalKey`], [`KeyList`] or
 //! [`FractionalIndex`](super::fractional_index::FractionalIndex) payload panics inside the bitcode
 //! decoder instead of erroring, so untrusted bytes must not reach [`decode_patches`] yet.
 
 use crate::cf_types::CfRule;
+use crate::collab::codec::KeyList;
 use crate::collab::formula::StableFormula;
 use crate::collab::fractional_index::{virtual_ordinal, FractionalKey};
 use crate::collab::log::Timestamp;
@@ -54,6 +55,7 @@ use crate::types::{
 };
 use crate::{COLUMN_WIDTH_FACTOR, ROW_HEIGHT_FACTOR};
 use bitcode::{Decode, Encode};
+use std::collections::HashMap;
 
 /// Identifies a sheet. Minted by hashing the creating replica's session, so two peers adding a
 /// sheet concurrently do not collide.
@@ -350,17 +352,14 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                         });
                     }
                 }
+                let mut styles = Vec::new();
                 for snap in prev {
                     for (col, props, _) in &snap.cell_styles {
-                        out.push(Patch::SetCellStyle {
-                            sheet: *sheet,
-                            at: (snap.key.clone(), col.clone()),
-                            props: props.clone(),
-                            ts: None,
-                            prev: Vec::new(),
-                        });
+                        let at = (snap.key.clone(), col.clone());
+                        styles.push((at, props.clone(), Vec::new()));
                     }
                 }
+                out.extend(group_cell_styles(*sheet, styles));
             }
             Patch::DeleteColumns { sheet, keys, prev } => {
                 if prev.len() != keys.len() {
@@ -393,17 +392,14 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                         });
                     }
                 }
+                let mut styles = Vec::new();
                 for snap in prev {
                     for (row, props, _) in &snap.cell_styles {
-                        out.push(Patch::SetCellStyle {
-                            sheet: *sheet,
-                            at: (row.clone(), snap.key.clone()),
-                            props: props.clone(),
-                            ts: None,
-                            prev: Vec::new(),
-                        });
+                        let at = (row.clone(), snap.key.clone());
+                        styles.push((at, props.clone(), Vec::new()));
                     }
                 }
+                out.extend(group_cell_styles(*sheet, styles));
             }
             Patch::MoveRows { sheet, moves, prev } => {
                 if prev.len() != moves.len() {
@@ -463,6 +459,99 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
     out
 }
 
+/// One cell's style write: `(at, props, prev)`.
+pub(crate) type StyleWrite = (StableCellAddress, Vec<Property>, Vec<Property>);
+
+/// Group the individual cell styles together into patches using [CellTarget::Block].
+pub(crate) fn group_cell_styles(id: SheetId, writes: Vec<StyleWrite>) -> Vec<Patch> {
+    // `(props, prev)`, then each column with its rows, and where each column sits.
+    type Group = (
+        (Vec<Property>, Vec<Property>),
+        Vec<(FractionalKey, Vec<FractionalKey>)>,
+        HashMap<FractionalKey, usize>,
+    );
+    // Property is not `Hash`, so groups are keyed by their bitcode bytes.
+    let mut buffer = bitcode::Buffer::new();
+    let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for ((row, col), props, prev) in writes {
+        let pair = (props, prev);
+        let bytes = buffer.encode(&pair);
+        let g = match group_of.get(bytes) {
+            Some(&g) => g,
+            None => {
+                group_of.insert(bytes.to_vec(), groups.len());
+                groups.push((pair, Vec::new(), HashMap::new()));
+                groups.len() - 1
+            }
+        };
+        let (_, columns, column_of) = &mut groups[g];
+        let c = *column_of.entry(col.clone()).or_insert_with(|| {
+            columns.push((col, Vec::new()));
+            columns.len() - 1
+        });
+        columns[c].1.push(row);
+    }
+    let mut patches = Vec::new();
+    for ((props, prev), columns, _) in groups {
+        // Few blocks per group: a scan beats hashing whole row lists.
+        let mut blocks: Vec<(Vec<FractionalKey>, Vec<FractionalKey>)> = Vec::new();
+        for (col, rows) in columns {
+            match blocks.iter().position(|(r, _)| *r == rows) {
+                Some(b) => blocks[b].1.push(col),
+                None => blocks.push((rows, vec![col])),
+            }
+        }
+        for (mut rows, mut cols) in blocks {
+            let at = if rows.len() == 1 && cols.len() == 1 {
+                CellTarget::Cell((rows.remove(0), cols.remove(0)))
+            } else {
+                CellTarget::Block(KeyList(rows), KeyList(cols))
+            };
+            patches.push(Patch::SetCellStyle {
+                sheet: id,
+                at,
+                props: props.clone(),
+                ts: None,
+                prev: prev.clone(),
+            });
+        }
+    }
+    patches
+}
+
+/// The cells a patch writes, fixed by its author: rows inserted later are not covered.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub enum CellTarget {
+    /// A single cell: a bare [`StableCellAddress`] plus the variant tag on the wire.
+    Cell(StableCellAddress),
+    /// Every row × column combination of the two lists: `(rows, cols)`.
+    Block(KeyList, KeyList),
+}
+
+impl CellTarget {
+    /// Every cell named, rows outer and columns inner.
+    pub fn cells(&self) -> impl Iterator<Item = StableCellAddress> + '_ {
+        let (rows, cols): (&[FractionalKey], &[FractionalKey]) = match self {
+            CellTarget::Cell((row, col)) => (std::slice::from_ref(row), std::slice::from_ref(col)),
+            CellTarget::Block(rows, cols) => (&rows.0, &cols.0),
+        };
+        (rows.iter()).flat_map(move |r| cols.iter().map(move |c| (r.clone(), c.clone())))
+    }
+
+    /// Number of cells named.
+    pub fn len(&self) -> usize {
+        match self {
+            CellTarget::Cell(_) => 1,
+            CellTarget::Block(rows, cols) => rows.0.len() * cols.0.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub enum Patch {
     // ---- Cells ----
@@ -480,12 +569,12 @@ pub enum Patch {
         #[bitcode(skip)]
         prev: Box<Option<CellInput>>,
     },
-    /// The listed attributes of the cell's own formatting.
+    /// The listed attributes of the own formatting of every cell `at` names.
     /// To clear single style property is to set it to default value.
     /// To clear entire style is to list all style properties with their default values.
     SetCellStyle {
         sheet: SheetId,
-        at: StableCellAddress,
+        at: CellTarget,
         props: Vec<Property>,
 
         /// See [`Patch::SetCellValue`]'s `ts`.
@@ -1589,8 +1678,15 @@ mod test {
             },
             Patch::SetCellStyle {
                 sheet: 7,
-                at: (key(1), key(3)),
+                at: CellTarget::Cell((key(1), key(3))),
                 props: vec![Property::FontBold(true), Property::StyleRef(Some(42))],
+                ts: None,
+                prev: Vec::new(),
+            },
+            Patch::SetCellStyle {
+                sheet: 7,
+                at: CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3)])),
+                props: vec![Property::FontBold(true)],
                 ts: None,
                 prev: Vec::new(),
             },

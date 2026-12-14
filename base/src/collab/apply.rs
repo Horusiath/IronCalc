@@ -261,18 +261,22 @@ fn touches_sheet_names(patches: &[Patch]) -> bool {
     })
 }
 
-fn displaces(reorders: &[Reorder], len: usize) -> bool {
+/// Whether the queued reorders can shift what a formula's references lower to.
+fn displaces(fi: &FractionalIndex) -> bool {
+    let reorders = fi.reorders();
     let inserted: usize = (reorders.iter())
         .map(|r| match r {
             Reorder::Inserted { count, .. } => *count,
             _ => 0,
         })
         .sum();
-    let old = len.saturating_sub(inserted);
-    (reorders.iter()).any(|r| match r {
+    let old = fi.len().saturating_sub(inserted);
+    let shifts = (reorders.iter()).any(|r| match r {
         Reorder::Inserted { at, .. } => *at < old,
         Reorder::Removed { .. } | Reorder::Moved { .. } => true,
-    })
+    });
+    // Otherwise only appends, sitting from `old` on: they move a dead corner sorting after them.
+    shifts || fi.moved_after(old)
 }
 
 fn store_style(sheet: &mut Worksheet<Stable>, (row, column): (i32, i32), s: i32) {
@@ -326,7 +330,7 @@ impl Worksheet<Stable> {
         if reorders.is_empty() {
             return;
         }
-        index.reordered.0 |= displaces(reorders, fi.len());
+        index.reordered.0 |= displaces(fi);
         // On the rows axis the row records follow the same change as the cells: record `r` keeps
         // naming `active[r - 1]`, and `rows` stays sorted by `r`. A removed row's record goes with
         // it; the handler that hides a row takes out what it keeps first.
@@ -3256,5 +3260,27 @@ mod test {
         next.deliver(&mut restored);
         next.deliver(&mut model);
         assert_eq!(restored.workbook, model.workbook);
+    }
+
+    /// An append displaces nothing, unless it sorts before a deleted key a range corner may name.
+    #[test]
+    fn an_append_displaces_only_before_a_dead_key() {
+        let mut fi = FractionalIndex::new(Vec::new(), Vec::new(), [0, 0, 0, 1]);
+        let rows = fi.plan_virtual(4);
+        fi.insert_keys_at(&rows, PAST);
+        fi.clear_reorders();
+
+        let tail = fi.plan_insert(4, 2); // rows 5-6, past every key
+        fi.insert_keys_at(&tail, PAST);
+        assert!(!displaces(&fi));
+        fi.clear_reorders();
+
+        // Rows 5-6 deleted, then a run minted between rows 4 and 5 lands at the live tail.
+        let between = fi.plan_insert(4, 1);
+        fi.remove_keys_at(&tail, PAST);
+        fi.clear_reorders();
+        fi.insert_keys_at(&between, PAST);
+        assert_eq!(fi.reorders(), [Reorder::Inserted { at: 4, count: 1 }]);
+        assert!(displaces(&fi));
     }
 }

@@ -5310,6 +5310,39 @@ mod test {
     }
 
     #[test]
+    fn tail_insert_before_a_dead_corner_grows_the_range() {
+        // Rows: A7 sums C6:C11; B deletes rows 10-12 while A inserts three rows above row 11.
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 7, 1, "=SUM(C$6:$C11)".to_string())
+            .unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+        b.delete_rows(0, 10, 3).unwrap();
+        a.insert_rows(0, 11, 3).unwrap();
+        exchange(&mut a, &mut b);
+        for model in [&a, &b] {
+            let formula = Some("=SUM(C$6:$C12)".to_string());
+            assert_eq!(model.get_cell_formula(0, 7, 1), Ok(formula));
+        }
+
+        // Columns: E2 sums E6:F6; A deletes columns F-H while B inserts a column before F.
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 2, 5, "=SUM(E$6:$F6)".to_string())
+            .unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+        a.delete_columns(0, 6, 3).unwrap();
+        b.insert_columns(0, 6, 1).unwrap();
+        exchange(&mut a, &mut b);
+        for model in [&a, &b] {
+            let formula = Some("=SUM(E$6:$F6)".to_string());
+            assert_eq!(model.get_cell_formula(0, 2, 5), Ok(formula));
+        }
+    }
+
+    #[test]
     fn undo_move_concurrent() {
         let mut a = CollabModel::new(1);
         a.new_sheet();

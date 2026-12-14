@@ -848,6 +848,14 @@ impl FractionalIndex {
         true
     }
 
+    /// Whether `moved` space holds a key sorting after the active entry at `index`.
+    pub fn moved_after(&self, index: usize) -> bool {
+        match (self.moved.last(), self.active.get(index)) {
+            (Some(m), Some(a)) => m.key > a.key,
+            _ => false,
+        }
+    }
+
     /// Where `key` would sit among the active entries, whether or not it is one of them.
     pub fn active_index(&self, key: &FractionalKey) -> usize {
         match self.active.binary_search_by_key(&key, |e| &e.key) {

@@ -2960,12 +2960,14 @@ impl<'a> UserModel<'a, crate::collab::model::Stable> {
                     .ok_or_else(|| format!("Named style '{name}' not found"))?;
                 s.model.create_named_style(name, &style, includes)?;
             }
-            for row in row_start..=row_end {
-                for column in column_start..=column_end {
-                    s.model.set_cell_style_by_name(sheet, row, column, name)?;
-                }
-            }
-            Ok(())
+            let area = Area {
+                sheet,
+                row: row_start,
+                column: column_start,
+                width: column_end - column_start + 1,
+                height: row_end - row_start + 1,
+            };
+            s.model.set_range_style_by_name(&area, name)
         })
     }
 

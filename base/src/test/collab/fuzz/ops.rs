@@ -68,6 +68,14 @@ pub(crate) enum Op {
         path: &'static str,
         value: &'static str,
     },
+    /// `range_clear_formatting`; whole columns and rows as in [`Op::SetStyle`].
+    ClearFormatting {
+        sheet: u32,
+        row: i32,
+        col: i32,
+        width: i32,
+        height: i32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +104,7 @@ pub(crate) struct OpWeights {
     pub undo: u32,
     pub redo: u32,
     pub set_style: u32,
+    pub clear_formatting: u32,
 }
 
 impl Default for OpWeights {
@@ -112,12 +121,13 @@ impl Default for OpWeights {
             undo: 6,
             redo: 3,
             set_style: 6,
+            clear_formatting: 3,
         }
     }
 }
 
 impl OpWeights {
-    fn table(&self) -> [u32; 11] {
+    fn table(&self) -> [u32; 12] {
         [
             self.set_input,
             self.clear,
@@ -130,6 +140,7 @@ impl OpWeights {
             self.undo,
             self.redo,
             self.set_style,
+            self.clear_formatting,
         ]
     }
 }
@@ -169,9 +180,9 @@ const STYLES: &[(&str, &str)] = &[
     ("num_fmt", "0.00%"),
 ];
 
-fn set_style(rng: &mut Rng, cfg: &FuzzConfig, sheet: u32, row: i32, col: i32) -> Op {
-    let (path, value) = *STYLES.choose(rng).unwrap();
-    let (row, col, width, height) = match rng.random_range(0..10) {
+/// `(row, col, width, height)` of a style range: now and then a whole column or row.
+fn style_area(rng: &mut Rng, cfg: &FuzzConfig, row: i32, col: i32) -> (i32, i32, i32, i32) {
+    match rng.random_range(0..10) {
         0 => (1, col, 1, LAST_ROW),
         1 => (row, 1, LAST_COLUMN, 1),
         _ => (
@@ -180,7 +191,12 @@ fn set_style(rng: &mut Rng, cfg: &FuzzConfig, sheet: u32, row: i32, col: i32) ->
             rng.random_range(1..=(cfg.max_cols - col + 1).min(4)),
             rng.random_range(1..=(cfg.max_rows - row + 1).min(4)),
         ),
-    };
+    }
+}
+
+fn set_style(rng: &mut Rng, cfg: &FuzzConfig, sheet: u32, row: i32, col: i32) -> Op {
+    let (path, value) = *STYLES.choose(rng).unwrap();
+    let (row, col, width, height) = style_area(rng, cfg, row, col);
     Op::SetStyle {
         sheet,
         row,
@@ -229,6 +245,16 @@ pub(crate) fn next_op(rng: &mut Rng, cfg: &FuzzConfig, peer: &UserModel<Stable>)
             8 => peer.can_undo().then_some(Op::Undo),
             9 => peer.can_redo().then_some(Op::Redo),
             10 => Some(set_style(rng, cfg, sheet, row, col)),
+            11 => {
+                let (row, col, width, height) = style_area(rng, cfg, row, col);
+                Some(Op::ClearFormatting {
+                    sheet,
+                    row,
+                    col,
+                    width,
+                    height,
+                })
+            }
             _ => unreachable!(),
         };
         if let Some(op) = op {

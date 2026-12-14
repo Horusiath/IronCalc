@@ -57,6 +57,24 @@ use std::hash::{Hash, Hasher};
 
 pub(crate) const DEFAULT_SHEET_ID: SheetId = 1;
 
+/// The writes of a clear cell request, kept by kind so the style writes pack once.
+#[derive(Default)]
+struct ClearWrites {
+    values: Vec<Patch>,
+    styles: Vec<StyleWrite>,
+    links: Vec<Patch>,
+}
+
+impl ClearWrites {
+    /// Every value tombstone first: it takes the cell, and the style written after restores it.
+    fn into_patches(self, id: SheetId) -> Vec<Patch> {
+        let mut patches = self.values;
+        patches.extend(group_cell_styles(id, self.styles));
+        patches.extend(self.links);
+        patches
+    }
+}
+
 impl CollabModel<'_> {
     /// Applies `patches` as one commit and queues it for the log.
     ///
@@ -573,8 +591,9 @@ impl CollabModel<'_> {
                 Ok(patches)
             }
             None => {
-                // clear cell
-                patches.extend(self.clear_patches(i, id, at, false));
+                let mut clear = ClearWrites::default();
+                self.clear_cell(i, id, at, false, &mut clear);
+                patches.extend(clear.into_patches(id));
                 Ok(patches)
             }
         }
@@ -640,12 +659,19 @@ impl CollabModel<'_> {
         (!props.is_empty()).then_some((props, prev))
     }
 
-    /// The patches clearing the cell at `at`: the value tombstone, and the style either written
-    /// back (the value write takes the cell with it) or cleared alongside it when `all`.
+    /// Collects the writes clearing the cell at `at`: the value tombstone, and the style either
+    /// written back (the value write takes the cell with it) or cleared alongside it when `all`.
     ///
     /// Both registers are always written, even where there is nothing to clear: the stamps are what
     /// make a concurrent older write to the cell lose whichever order it arrives in.
-    fn clear_patches(&self, i: usize, id: SheetId, at: StableCellAddress, all: bool) -> Vec<Patch> {
+    fn clear_cell(
+        &self,
+        i: usize,
+        id: SheetId,
+        at: StableCellAddress,
+        all: bool,
+        out: &mut ClearWrites,
+    ) {
         let prev = self.cell_input(i, &at);
         let stored = self.cell_style_at(i, &at).unwrap_or_default();
         let parent = self.workbook.worksheets[i].index.parents.get(&at).copied();
@@ -679,31 +705,22 @@ impl CollabModel<'_> {
                 .collect();
             (props.clone(), props)
         };
-        let mut patches = vec![
-            Patch::SetCellValue {
+        out.values.push(Patch::SetCellValue {
+            sheet: id,
+            at: at.clone(),
+            value: None,
+            ts: None,
+            prev: Box::new(prev),
+        });
+        if let Some(link) = self.workbook.worksheets[i].index.links.get(&at) {
+            out.links.push(Patch::SetCellLink {
                 sheet: id,
                 at: at.clone(),
-                value: None,
-                ts: None,
-                prev: Box::new(prev),
-            },
-            Patch::SetCellStyle {
-                sheet: id,
-                at: CellTarget::Cell(at.clone()),
-                props,
-                ts: None,
-                prev: prev_props,
-            },
-        ];
-        if let Some(link) = self.workbook.worksheets[i].index.links.get(&at) {
-            patches.push(Patch::SetCellLink {
-                sheet: id,
-                at,
                 link: None,
                 prev: Some(link.clone()),
             });
         }
-        patches
+        out.styles.push((at, props, prev_props));
     }
 
     /// The patches clearing every cell the `area` actually holds, styles included when `all`.
@@ -717,7 +734,7 @@ impl CollabModel<'_> {
         let id = self.sheet_of(area.sheet)?;
         let i = area.sheet as usize;
         let sheet = &self.workbook.worksheets[i];
-        let mut patches = Vec::new();
+        let mut clear = ClearWrites::default();
         for row in area.row..area.row + area.height {
             let Some(row_key) = Stable::row_at(&sheet.index, row) else {
                 continue;
@@ -729,10 +746,10 @@ impl CollabModel<'_> {
                 if sheet.cell(row, column).is_none() {
                     continue;
                 }
-                patches.extend(self.clear_patches(i, id, (row_key.clone(), col_key), all));
+                self.clear_cell(i, id, (row_key.clone(), col_key), all, &mut clear);
             }
         }
-        Ok(patches)
+        Ok(clear.into_patches(id))
     }
 
     /// Validates that `(sheet, row, column)` is addressable, as the ordinal writers do.
@@ -1163,7 +1180,9 @@ impl CollabModel<'_> {
         self.prepare_local_write(sheet, row, column)?;
         let id = self.sheet_of(sheet)?;
         let (at, mut patches) = self.resolve_cell(i, id, row, column);
-        patches.extend(self.clear_patches(i, id, at, true));
+        let mut clear = ClearWrites::default();
+        self.clear_cell(i, id, at, true, &mut clear);
+        patches.extend(clear.into_patches(id));
         self.commit_local(patches);
         Ok(())
     }
@@ -1228,6 +1247,7 @@ impl CollabModel<'_> {
         patches.extend(self.write_patches(sheet, row, column, Some(input), style)?);
         // A covered cell holding nothing authored needs no write, and no key.
         let id = self.sheet_of(sheet)?;
+        let mut clear = ClearWrites::default();
         for r in row..=last_row {
             for c in column..=last_column {
                 if (r, c) == (row, column) {
@@ -1243,19 +1263,17 @@ impl CollabModel<'_> {
                 if self.cell_input(i, &at).is_none() {
                     continue;
                 }
-                let mut clear = self.clear_patches(i, id, at, false);
-                for patch in &mut clear {
-                    if let Patch::SetCellStyle { props, .. } = patch {
-                        for prop in props.iter_mut() {
-                            if let Property::QuotePrefix(quoted) = prop {
-                                *quoted = false;
-                            }
-                        }
-                    }
-                }
-                patches.extend(clear);
+                self.clear_cell(i, id, at, false, &mut clear);
             }
         }
+        for (_, props, _) in &mut clear.styles {
+            for prop in props.iter_mut() {
+                if let Property::QuotePrefix(quoted) = prop {
+                    *quoted = false;
+                }
+            }
+        }
+        patches.extend(clear.into_patches(id));
         self.commit_local(patches);
         Ok(())
     }
@@ -1392,6 +1410,7 @@ impl CollabModel<'_> {
         }
         // In key order, as the patches always were.
         cells.sort();
+        let mut writes = Vec::with_capacity(cells.len());
         for at in cells {
             let Some(prev) = self.cell_style_at(i, &at) else {
                 continue; // nothing to clear
@@ -1403,14 +1422,9 @@ impl CollabModel<'_> {
                 props.push(Property::StyleRef(None));
                 prev.push(Property::StyleRef(parent));
             }
-            patches.push(Patch::SetCellStyle {
-                sheet: id,
-                at: CellTarget::Cell(at),
-                props,
-                ts: None,
-                prev,
-            });
+            writes.push((at, props, prev));
         }
+        patches.extend(group_cell_styles(id, writes));
         if !patches.is_empty() {
             self.commit_local(patches);
         }
@@ -1581,6 +1595,18 @@ impl CollabModel<'_> {
         column: i32,
         style_name: &str,
     ) -> Result<(), String> {
+        let area = Area {
+            sheet,
+            row,
+            column,
+            width: 1,
+            height: 1,
+        };
+        self.set_range_style_by_name(&area, style_name)
+    }
+
+    /// [`Self::set_cell_style_by_name`] on every cell of `area`, as one commit.
+    pub fn set_range_style_by_name(&mut self, area: &Area, style_name: &str) -> Result<(), String> {
         // Two tables: the registers hold every authored style and the derived table those plus the
         // built-ins no register owns.
         let (reference, style, includes) = match self.style_id_by_name(style_name) {
@@ -1596,30 +1622,41 @@ impl CollabModel<'_> {
                 StyleIncludes::default(),
             ),
         };
-        let i = self.check_cell(sheet, row, column)?;
-        let id = self.sheet_of(sheet)?;
-        let (at, mut patches) = self.resolve_cell(i, id, row, column);
-        let current = self.cell_style_at(i, &at).unwrap_or_default();
-        let parent = self.workbook.worksheets[i].index.parents.get(&at).copied();
-        let mut props = vec![Property::StyleRef(reference)];
-        let mut prev = vec![Property::StyleRef(parent)];
+        if area.width < 1 || area.height < 1 {
+            return Ok(());
+        }
+        let (last_row, last_column) = (area.row + area.height - 1, area.column + area.width - 1);
+        let i = self.check_cell(area.sheet, area.row, area.column)?;
+        self.check_cell(area.sheet, last_row, last_column)?;
+        let id = self.sheet_of(area.sheet)?;
+        let mut patches = Vec::new();
+        let rows = self.row_keys(i, id, area.row, last_row, &mut patches);
+        let cols = self.col_keys(i, id, area.column, last_column, &mut patches);
         // A quote prefix belongs to no category: the cell's own state, which applying a name keeps.
-        for kind in PropKind::STYLE {
-            if kind
-                .category()
-                .is_some_and(|category| category.included(&includes))
-            {
-                props.extend(Property::read(&style, kind));
-                prev.extend(Property::read(&current, kind));
+        let kinds: Vec<PropKind> = (PropKind::STYLE.into_iter())
+            .filter(|kind| {
+                kind.category()
+                    .is_some_and(|category| category.included(&includes))
+            })
+            .collect();
+        let mut props = vec![Property::StyleRef(reference)];
+        for &kind in &kinds {
+            props.extend(Property::read(&style, kind));
+        }
+        let mut writes = Vec::with_capacity(rows.len() * cols.len());
+        for row_key in &rows {
+            for col_key in &cols {
+                let at = (row_key.clone(), col_key.clone());
+                let current = self.cell_style_at(i, &at).unwrap_or_default();
+                let parent = self.workbook.worksheets[i].index.parents.get(&at).copied();
+                let mut prev = vec![Property::StyleRef(parent)];
+                for &kind in &kinds {
+                    prev.extend(Property::read(&current, kind));
+                }
+                writes.push((at, props.clone(), prev));
             }
         }
-        patches.push(Patch::SetCellStyle {
-            sheet: id,
-            at: CellTarget::Cell(at),
-            props,
-            ts: None,
-            prev,
-        });
+        patches.extend(group_cell_styles(id, writes));
         self.commit_local(patches);
         Ok(())
     }
@@ -5452,6 +5489,205 @@ mod test {
         }
     }
 
+    /// `(is_block, cells)` of every style target in a commit, sorted.
+    fn style_shapes(commit: &Commit) -> Vec<(bool, usize)> {
+        let mut shapes: Vec<(bool, usize)> = (style_targets(commit).iter())
+            .map(|t| (matches!(t, CellTarget::Block(..)), t.len()))
+            .collect();
+        shapes.sort();
+        shapes
+    }
+
+    /// Undoes `commit` on `a`, checks it lands on `before`, and redoes it.
+    fn undo_redo(a: &mut CollabModel<'_>, commit: &Commit, before: &str) {
+        let after = projection(a);
+        let undo = invert_patches(&commit.patches);
+        a.commit_local(undo.clone());
+        assert_eq!(projection(a), before);
+        a.commit_local(invert_patches(&undo));
+        assert_eq!(projection(a), after);
+    }
+
+    /// Sheet 0 with `area` bold and A1 italic instead, so A1's `prev` is a group of its own.
+    fn styled_sheet(area: &Area) -> CollabModel<'static> {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.update_range_style(area, "font.b", "true").unwrap();
+        a.set_cell_style(0, 1, 1, &italic()).unwrap();
+        a
+    }
+
+    #[test]
+    fn clear_formatting_emits_blocks() {
+        let mut a = styled_sheet(&area(1, 1, 5, 100));
+        let setup = a.flush();
+        let before = projection(&a);
+        a.range_clear_formatting(&area(1, 1, 5, 100)).unwrap();
+        let commits = a.flush();
+        assert_eq!(
+            style_shapes(&commits[0]),
+            [(false, 1), (true, 99), (true, 400)]
+        );
+        for (row, column) in [(1, 1), (2, 1), (100, 5)] {
+            assert_eq!(a.get_style_for_cell(0, row, column), Ok(Style::default()));
+        }
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &setup);
+        deliver(&mut b, 1, &commits);
+        assert_eq!(b.workbook, a.workbook);
+        undo_redo(&mut a, &commits[0], &before);
+
+        a.set_cell_style(0, 7, 7, &bold()).unwrap();
+        a.flush();
+        a.range_clear_formatting(&area(7, 7, 1, 1)).unwrap();
+        let commits = a.flush();
+        assert_eq!(style_shapes(&commits[0]), [(false, 1)]);
+    }
+
+    #[test]
+    fn clear_formatting_names_only_existing_cells() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        for (row, column) in [(1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2), (2, 3)] {
+            a.set_cell_style(0, row, column, &bold()).unwrap();
+        }
+        a.flush();
+        let before = projection(&a);
+        a.range_clear_formatting(&area(1, 1, 3, 3)).unwrap();
+        let commits = a.flush();
+        // C1 and C3 hold nothing, so column C is a block of its own and they stay absent.
+        assert_eq!(style_shapes(&commits[0]), [(false, 1), (true, 6)]);
+        assert!(a.workbook.worksheets[0].cell(1, 3).is_none());
+        assert!(a.workbook.worksheets[0].cell(3, 3).is_none());
+        undo_redo(&mut a, &commits[0], &before);
+    }
+
+    #[test]
+    fn range_clear_emits_blocks() {
+        let mut a = styled_sheet(&area(1, 1, 5, 20));
+        for row in 1..=20 {
+            for column in 1..=5 {
+                a.set_user_input(0, row, column, "x".to_string()).unwrap();
+            }
+        }
+        let link = Link::External {
+            target: "https://ironcalc.com".to_string(),
+            tooltip: None,
+        };
+        a.set_cell_link(0, 3, 3, link.clone()).unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+        let before = projection(&a);
+
+        for all in [false, true] {
+            if all {
+                a.range_clear_all(&area(1, 1, 5, 20)).unwrap();
+            } else {
+                a.range_clear_contents(&area(1, 1, 5, 20)).unwrap();
+            }
+            let commits = a.flush();
+            let patches = &commits[0].patches;
+            assert_eq!(
+                style_shapes(&commits[0]),
+                [(false, 1), (true, 19), (true, 80)]
+            );
+            let values = count(&commits[0], |p| matches!(p, Patch::SetCellValue { .. }));
+            assert_eq!(values, 100);
+            // Every tombstone ahead of the styles, as a tombstone takes its cell's style along.
+            let first_style = patches
+                .iter()
+                .position(|p| matches!(p, Patch::SetCellStyle { .. }));
+            assert_eq!(first_style, Some(values));
+            assert!(matches!(patches.last(), Some(Patch::SetCellLink { .. })));
+            assert_eq!(a.get_formatted_cell_value(0, 5, 3), Ok(String::new()));
+            assert_eq!(a.get_cell_link(0, 3, 3), Ok(None));
+            assert_eq!(a.get_style_for_cell(0, 5, 3).unwrap().font.b, !all);
+            assert_eq!(a.get_style_for_cell(0, 1, 1).unwrap().font.i, !all);
+            deliver(&mut b, 1, &commits);
+            assert_eq!(b.workbook, a.workbook);
+            undo_redo(&mut a, &commits[0], &before);
+            a.commit_local(invert_patches(&commits[0].patches));
+            assert_eq!(a.get_cell_link(0, 3, 3), Ok(Some(link.clone())));
+            deliver(&mut b, 1, &a.flush());
+        }
+
+        a.cell_clear_all(0, 2, 2).unwrap();
+        assert_eq!(style_shapes(&a.flush()[0]), [(false, 1)]);
+    }
+
+    #[test]
+    fn range_clear_names_only_existing_cells() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        for (row, column) in [(1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2), (2, 3)] {
+            a.set_user_input(0, row, column, "x".to_string()).unwrap();
+        }
+        a.flush();
+        let before = projection(&a);
+        a.range_clear_all(&area(1, 1, 3, 4)).unwrap();
+        let commits = a.flush();
+        let values = count(&commits[0], |p| matches!(p, Patch::SetCellValue { .. }));
+        assert_eq!(values, 7);
+        assert_eq!(style_shapes(&commits[0]), [(false, 1), (true, 6)]);
+        assert_eq!(a.workbook.worksheets[0].index.cols.len(), 3);
+        undo_redo(&mut a, &commits[0], &before);
+    }
+
+    #[test]
+    fn array_formula_clears_covered_cells_as_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        for (row, column) in [(2, 1), (3, 1), (4, 1), (1, 2), (2, 2), (3, 2), (4, 2)] {
+            a.set_user_input(0, row, column, "'1".to_string()).unwrap();
+        }
+        a.flush();
+        assert!(a.get_style_for_cell(0, 3, 1).unwrap().quote_prefix);
+        let before = projection(&a);
+        a.set_user_array_formula(0, 1, 1, 2, 4, "=1").unwrap();
+        let commits = a.flush();
+        let mut blocks: Vec<usize> = (style_targets(&commits[0]).iter())
+            .filter(|t| matches!(t, CellTarget::Block(..)))
+            .map(|t| t.len())
+            .collect();
+        blocks.sort();
+        assert_eq!(blocks, [3, 4]);
+        for (row, column) in [(3, 1), (1, 2)] {
+            assert!(!a.get_style_for_cell(0, row, column).unwrap().quote_prefix);
+        }
+        undo_redo(&mut a, &commits[0], &before);
+    }
+
+    #[test]
+    fn named_style_range_emits_blocks() {
+        let mut a = styled_sheet(&area(1, 1, 5, 20));
+        a.create_named_style("strong", &struck(), StyleIncludes::default())
+            .unwrap();
+        a.flush();
+        let before = projection(&a);
+        a.set_range_style_by_name(&area(1, 1, 5, 20), "strong")
+            .unwrap();
+        let commits = a.flush();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            style_shapes(&commits[0]),
+            [(false, 1), (true, 19), (true, 80)]
+        );
+        for (row, column) in [(1, 1), (20, 5)] {
+            assert_eq!(a.get_style_for_cell(0, row, column), Ok(struck()));
+        }
+        undo_redo(&mut a, &commits[0], &before);
+        // Cells parented to it follow an update.
+        let mut bolder = struck();
+        bolder.font.b = true;
+        a.update_named_style("strong", "strong", &bolder, StyleIncludes::default())
+            .unwrap();
+        assert_eq!(a.get_style_for_cell(0, 20, 5), Ok(bolder));
+
+        a.flush();
+        a.set_cell_style_by_name(0, 30, 1, "strong").unwrap();
+        assert_eq!(style_shapes(&a.flush()[0]), [(false, 1)]);
+    }
+
     #[test]
     fn undo_delete_restores_styles_as_blocks() {
         let mut a = CollabModel::new(1);
@@ -6206,8 +6442,9 @@ mod test {
         let clear = &commits[0];
         // Only the four cells the sheet holds are written, and nothing is materialized for the rest.
         assert_eq!(count(clear, |p| matches!(p, Patch::SetCellValue { .. })), 4);
-        assert_eq!(count(clear, |p| matches!(p, Patch::SetCellStyle { .. })), 4);
-        assert_eq!(clear.patches.len(), 8);
+        // A1 and A2 write back the same default style, so they share a block.
+        assert_eq!(count(clear, |p| matches!(p, Patch::SetCellStyle { .. })), 3);
+        assert_eq!(clear.patches.len(), 7);
         assert_eq!(a.workbook.worksheets[0].index.rows.len(), 2);
 
         // Contents gone, formatting kept.

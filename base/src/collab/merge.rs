@@ -3,7 +3,7 @@
 use crate::collab::fractional_index::{FractionalIndex, FractionalKey};
 use crate::collab::log::Timestamp;
 use crate::collab::model::{CollabModel, StableCellAddress, StableRange};
-use crate::collab::patch::{CellTarget, Patch, Property};
+use crate::collab::patch::{group_cell_styles, Patch, Property};
 use crate::expressions::types::Area;
 use crate::merged_cells::{merge_across_ranges, merge_down_ranges};
 use crate::types::{Alignment, Cell, HorizontalAlignment};
@@ -252,6 +252,7 @@ impl CollabModel<'_> {
             }
         }
 
+        let mut writes = Vec::with_capacity((width * height) as usize);
         for r in row..row + height {
             for c in column..column + width {
                 let at = at_of(r, c);
@@ -271,15 +272,10 @@ impl CollabModel<'_> {
                 // Every attribute is stamped: a cleared cell keeps no style of its own, and the
                 // merged style has to outrank whatever the anchor's own write left behind.
                 let stored = self.cell_style_at(i, &at).unwrap_or_default();
-                patches.push(Patch::SetCellStyle {
-                    sheet: id,
-                    at: CellTarget::Cell(at),
-                    props: Property::all(&style),
-                    ts: None,
-                    prev: Property::all(&stored),
-                });
+                writes.push((at, Property::all(&style), Property::all(&stored)));
             }
         }
+        patches.extend(group_cell_styles(id, writes));
 
         let last = at_of(row + height - 1, column + width - 1);
         patches.push(Patch::SetMergedRange {
@@ -361,6 +357,7 @@ mod tests {
     use super::*;
     use crate::collab::log::Commit;
     use crate::collab::model::Stable;
+    use crate::collab::patch::{invert_patches, CellTarget};
     use crate::types::MergedCell;
     use crate::types::Worksheet;
     use crate::UserModel;
@@ -459,6 +456,70 @@ mod tests {
             assert_eq!(m.get_formatted_cell_value(0, 3, 3).unwrap(), "x");
             assert_eq!(m.get_formatted_cell_value(0, 2, 2).unwrap(), "");
         }
+    }
+
+    /// `(is_block, cells)` of every style target in a commit, sorted.
+    fn style_shapes(commit: &Commit) -> Vec<(bool, usize)> {
+        let mut shapes: Vec<(bool, usize)> = (commit.patches.iter())
+            .filter_map(|p| match p {
+                Patch::SetCellStyle { at, .. } => {
+                    Some((matches!(at, CellTarget::Block(..)), at.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        shapes.sort();
+        shapes
+    }
+
+    fn styles(model: &CollabModel<'_>) -> Vec<crate::types::Style> {
+        let cells = (1..=6).flat_map(|row| (1..=6).map(move |col| (row, col)));
+        cells
+            .map(|(row, col)| model.get_style_for_cell(0, row, col).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn merge_styles_emit_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 1, 1, "x".to_string()).unwrap();
+        a.update_range_style(&area(1, 1, 1, 1), "font.b", "true")
+            .unwrap();
+        a.flush();
+        let before = styles(&a);
+        a.merge_cells(&area(1, 1, 3, 4)).unwrap();
+        let commits = a.flush();
+        // A1 held the bold already; the rest share one write, column A short of its first row.
+        assert_eq!(
+            style_shapes(&commits[0]),
+            [(false, 1), (true, 3), (true, 8)]
+        );
+        assert!(matches!(
+            commits[0].patches.last(),
+            Some(Patch::SetMergedRange { .. })
+        ));
+        assert!(a.get_style_for_cell(0, 4, 3).unwrap().font.b);
+        a.commit_local(invert_patches(&commits[0].patches));
+        assert_eq!(styles(&a), before);
+        assert!(a.get_merged_cells(0).unwrap().is_empty());
+
+        // Borders stay on the edges, so only the interior shares a write.
+        let mut boxed = a.get_style_for_cell(0, 1, 1).unwrap();
+        let thin = Some(crate::types::BorderItem {
+            style: crate::types::BorderStyle::Thin,
+            color: crate::types::Color::Rgb("#000000".to_string()),
+        });
+        let border = &mut boxed.border;
+        (border.top, border.bottom) = (thin.clone(), thin.clone());
+        (border.left, border.right) = (thin.clone(), thin);
+        a.set_cell_style(0, 1, 1, &boxed).unwrap();
+        a.flush();
+        a.merge_cells(&area(1, 1, 4, 4)).unwrap();
+        let shapes = style_shapes(&a.flush()[0]);
+        assert_eq!(shapes.iter().map(|(_, cells)| cells).sum::<usize>(), 16);
+        assert!(shapes.contains(&(true, 4)), "{shapes:?}");
+        assert_eq!(shapes.len(), 9);
     }
 
     #[test]

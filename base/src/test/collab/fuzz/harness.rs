@@ -141,6 +141,13 @@ fn apply_op(model: &mut UserModel<Stable>, op: &Op) {
             path,
             value,
         } => model.update_range_style(&area(*sheet, *row, *col, *width, *height), path, value),
+        Op::ClearFormatting {
+            sheet,
+            row,
+            col,
+            width,
+            height,
+        } => model.range_clear_formatting(&area(*sheet, *row, *col, *width, *height)),
     };
 }
 

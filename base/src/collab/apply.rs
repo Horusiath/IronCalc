@@ -486,7 +486,8 @@ fn keep_cell(
             };
         }
     }
-    newer_value || any_style
+    // An empty cell of the default style is no cell, as `store_style` has it.
+    (newer_value || any_style) && !matches!(cell, Cell::EmptyCell { s: 0 })
 }
 
 /// Whether a write stamped `ts` to `at` is dead: its row or column was removed at or after it,
@@ -1589,7 +1590,8 @@ impl CollabModel<'_> {
                     .filter(|r| r.custom_format)
                     .map_or(0, |r| r.s);
                 let s = overlay(&mut self.workbook.styles, own, &won);
-                let row = self.workbook.worksheets[i].row_mut(row);
+                let key = row;
+                let row = self.workbook.worksheets[i].row_mut(key);
                 row.s = s;
                 row.custom_format = s != 0;
                 // A row has no width; the kinds it does not own are simply skipped.
@@ -1602,6 +1604,10 @@ impl CollabModel<'_> {
                         Property::Hidden(hidden) => row.hidden = *hidden,
                         _ => {}
                     }
+                }
+                // Back to defaults: no record, as a delete leaves it.
+                if row.is_empty() {
+                    self.workbook.worksheets[i].remove_row_record(key);
                 }
             }
             Patch::SetColumnSpan {

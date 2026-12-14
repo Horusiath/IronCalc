@@ -543,6 +543,17 @@ impl Worksheet<Stable> {
             Err(at) => self.rows.insert_mut(at, Row::new(r)),
         }
     }
+
+    /// Drops the record of row `identity`, visible or hidden.
+    pub(crate) fn remove_row_record(&mut self, identity: &FractionalKey) {
+        let Some(p) = self.index.rows.position_of(identity) else {
+            self.index.hidden_rows.remove(identity);
+            return;
+        };
+        if let Ok(at) = self.rows.binary_search_by_key(&(p as i32 + 1), |row| row.r) {
+            self.rows.remove(at);
+        }
+    }
 }
 
 /// A collaborative model: the evaluation engine running directly on stably addressed storage.

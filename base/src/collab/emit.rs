@@ -5489,6 +5489,28 @@ mod test {
     }
 
     #[test]
+    fn row_delete_drops_default_styled_cell() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 3, 1, "x".to_string()).unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+
+        a.delete_rows(0, 3, 1).unwrap();
+        b.update_range_style(&area(3, 1, 1, 1), "num_fmt", "0.00%")
+            .unwrap();
+        b.update_range_style(&area(3, 1, 1, 1), "num_fmt", "general")
+            .unwrap();
+        a.set_column_style(0, 1, &italic()).unwrap();
+        let (from_a, from_b) = (a.flush(), b.flush());
+        deliver(&mut a, 2, &from_b);
+        deliver(&mut b, 1, &from_a);
+        let (wa, wb) = (&a.workbook.worksheets[0], &b.workbook.worksheets[0]);
+        assert_eq!(wb.sheet_data, wa.sheet_data);
+        assert!(b.get_style_for_cell(0, 3, 1).unwrap().font.i);
+    }
+
+    #[test]
     fn style_block_matches_cell_patches_over_deleted_row() {
         let mut a = CollabModel::new(1);
         a.new_sheet();

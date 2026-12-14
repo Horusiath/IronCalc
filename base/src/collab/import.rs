@@ -5,8 +5,8 @@ use crate::collab::fractional_index::{virtual_key, FractionalKey, KeyBuf, SESSIO
 use crate::collab::log::SessionId;
 use crate::collab::model::{CollabModel, CommentBody, Stable, StableRange};
 use crate::collab::patch::{
-    CellInput, CfProperty, ColState, ConditionalFormatState, NamedStyleId, Patch, RowState,
-    SeedCell, SeedValue, SheetContent, SheetIndexSeed, StableCfRule,
+    CellInput, CellTarget, CfProperty, ColState, ConditionalFormatState, NamedStyleId, Patch,
+    RowState, SeedCell, SeedValue, SheetContent, SheetIndexSeed, StableCfRule,
 };
 use crate::expressions::lexer::LexerMode;
 use crate::expressions::parser::Node;
@@ -361,10 +361,10 @@ impl CollabModel<'static> {
                 };
                 writes.push(Patch::SetCellValue {
                     sheet: id,
-                    at: (virtual_key(row as u32), virtual_key(column as u32)),
+                    at: CellTarget::Cell((virtual_key(row as u32), virtual_key(column as u32))),
                     value: Some(value),
                     ts: None,
-                    prev: Box::new(None),
+                    prev: vec![None],
                 });
             }
             // Conditional formatting formulas bind here too: the strings are English already, and

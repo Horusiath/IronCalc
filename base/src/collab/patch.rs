@@ -124,13 +124,14 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                 value,
                 prev,
                 ..
-            } => out.push(Patch::SetCellValue {
-                sheet: *sheet,
-                at: at.clone(),
-                value: (**prev).clone(),
-                ts: None,
-                prev: Box::new(value.clone()),
-            }),
+            } => {
+                if prev.len() == at.len() {
+                    let writes = (at.cells().zip(prev))
+                        .map(|(at, prev)| (at, prev.clone(), value.clone()))
+                        .collect();
+                    out.extend(group_cell_values(*sheet, writes));
+                }
+            }
             Patch::SetCellStyle {
                 sheet,
                 at,
@@ -345,10 +346,10 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                     for (col, input, _) in &snap.cell_values {
                         out.push(Patch::SetCellValue {
                             sheet: *sheet,
-                            at: (snap.key.clone(), col.clone()),
+                            at: CellTarget::Cell((snap.key.clone(), col.clone())),
                             value: Some(input.clone()),
                             ts: None,
-                            prev: Box::new(None),
+                            prev: vec![None],
                         });
                     }
                 }
@@ -385,10 +386,10 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                     for (row, input, _) in &snap.cell_values {
                         out.push(Patch::SetCellValue {
                             sheet: *sheet,
-                            at: (row.clone(), snap.key.clone()),
+                            at: CellTarget::Cell((row.clone(), snap.key.clone())),
                             value: Some(input.clone()),
                             ts: None,
-                            prev: Box::new(None),
+                            prev: vec![None],
                         });
                     }
                 }
@@ -462,62 +463,102 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
 /// One cell's style write: `(at, props, prev)`.
 pub(crate) type StyleWrite = (StableCellAddress, Vec<Property>, Vec<Property>);
 
-/// Group the individual cell styles together into patches using [CellTarget::Block].
-pub(crate) fn group_cell_styles(id: SheetId, writes: Vec<StyleWrite>) -> Vec<Patch> {
-    // `(props, prev)`, then each column with its rows, and where each column sits.
-    type Group = (
-        (Vec<Property>, Vec<Property>),
-        Vec<(FractionalKey, Vec<FractionalKey>)>,
-        HashMap<FractionalKey, usize>,
-    );
-    // Property is not `Hash`, so groups are keyed by their bitcode bytes.
+/// One cell's value write: `(at, value, prev)`.
+pub(crate) type ValueWrite = (StableCellAddress, Option<CellInput>, Option<CellInput>);
+
+/// Packs per-cell writes into targets: instead of writing each cell individually as
+/// `(row * col, value) * N`, we group them into blocks `(rows * N, cols * M, values * M * N)`.
+/// `K` is a grouping key.
+fn pack_cells<K: Encode + Clone, P>(
+    writes: impl IntoIterator<Item = (StableCellAddress, K, P)>,
+) -> Vec<(K, CellTarget, Vec<P>)> {
+    // The key, then each column with its rows and payloads, and where each column sits.
+    type Column<P> = (FractionalKey, Vec<FractionalKey>, Vec<P>);
+    type Group<K, P> = (K, Vec<Column<P>>, HashMap<FractionalKey, usize>);
+    // Rows, columns, and each column's payloads.
+    type Block<P> = (Vec<FractionalKey>, Vec<FractionalKey>, Vec<Vec<P>>);
     let mut buffer = bitcode::Buffer::new();
     let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
-    let mut groups: Vec<Group> = Vec::new();
-    for ((row, col), props, prev) in writes {
-        let pair = (props, prev);
-        let bytes = buffer.encode(&pair);
+    let mut groups: Vec<Group<K, P>> = Vec::new();
+    for ((row, col), key, payload) in writes {
+        let bytes = buffer.encode(&key);
         let g = match group_of.get(bytes) {
             Some(&g) => g,
             None => {
                 group_of.insert(bytes.to_vec(), groups.len());
-                groups.push((pair, Vec::new(), HashMap::new()));
+                groups.push((key, Vec::new(), HashMap::new()));
                 groups.len() - 1
             }
         };
         let (_, columns, column_of) = &mut groups[g];
         let c = *column_of.entry(col.clone()).or_insert_with(|| {
-            columns.push((col, Vec::new()));
+            columns.push((col, Vec::new(), Vec::new()));
             columns.len() - 1
         });
         columns[c].1.push(row);
+        columns[c].2.push(payload);
     }
-    let mut patches = Vec::new();
-    for ((props, prev), columns, _) in groups {
+    let mut out = Vec::new();
+    for (key, columns, _) in groups {
         // Few blocks per group: a scan beats hashing whole row lists.
-        let mut blocks: Vec<(Vec<FractionalKey>, Vec<FractionalKey>)> = Vec::new();
-        for (col, rows) in columns {
-            match blocks.iter().position(|(r, _)| *r == rows) {
-                Some(b) => blocks[b].1.push(col),
-                None => blocks.push((rows, vec![col])),
+        let mut blocks: Vec<Block<P>> = Vec::new();
+        for (col, rows, payloads) in columns {
+            match blocks.iter().position(|(r, ..)| *r == rows) {
+                Some(b) => {
+                    blocks[b].1.push(col);
+                    blocks[b].2.push(payloads);
+                }
+                None => blocks.push((rows, vec![col], vec![payloads])),
             }
         }
-        for (mut rows, mut cols) in blocks {
+        for (mut rows, mut cols, payloads) in blocks {
+            // Payloads are filed per column; targets list rows outer, columns inner.
+            let mut columns: Vec<_> = payloads.into_iter().map(Vec::into_iter).collect();
+            let mut cells = Vec::with_capacity(rows.len() * cols.len());
+            for _ in 0..rows.len() {
+                cells.extend(columns.iter_mut().filter_map(Iterator::next));
+            }
             let at = if rows.len() == 1 && cols.len() == 1 {
                 CellTarget::Cell((rows.remove(0), cols.remove(0)))
             } else {
                 CellTarget::Block(KeyList(rows), KeyList(cols))
             };
-            patches.push(Patch::SetCellStyle {
-                sheet: id,
-                at,
-                props: props.clone(),
-                ts: None,
-                prev: prev.clone(),
-            });
+            out.push((key.clone(), at, cells));
         }
     }
-    patches
+    out
+}
+
+/// Group the individual cell styles together into patches using [CellTarget::Block].
+pub(crate) fn group_cell_styles(id: SheetId, writes: Vec<StyleWrite>) -> Vec<Patch> {
+    let writes = writes
+        .into_iter()
+        .map(|(at, props, prev)| (at, (props, prev), ()));
+    pack_cells(writes)
+        .into_iter()
+        .map(|((props, prev), at, _)| Patch::SetCellStyle {
+            sheet: id,
+            at,
+            props,
+            ts: None,
+            prev,
+        })
+        .collect()
+}
+
+/// Group cell values into patches using [CellTarget::Block], by the value written alone: each
+/// patch keeps every cell's `prev`.
+pub(crate) fn group_cell_values(id: SheetId, writes: Vec<ValueWrite>) -> Vec<Patch> {
+    pack_cells(writes)
+        .into_iter()
+        .map(|(value, at, prev)| Patch::SetCellValue {
+            sheet: id,
+            at,
+            value,
+            ts: None,
+            prev,
+        })
+        .collect()
 }
 
 /// The cells a patch writes, fixed by its author: rows inserted later are not covered.
@@ -554,20 +595,20 @@ impl CellTarget {
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub enum Patch {
-    // ---- Cells ----
-    /// `value: None` clears the cell's contents. A range clear fans out to one patch per populated
-    /// cell, so that every write stays a single-register assignment.
+    /// `value` written into every cell `at` names; `None` clears the contents. Each cell is still
+    /// a single-register assignment.
     SetCellValue {
         sheet: SheetId,
-        at: StableCellAddress,
+        at: CellTarget,
         value: Option<CellInput>,
 
         /// `None` applies at the commit's stamp; `Some` replays at the given stamp — undo restores
         /// use it so they lose to concurrent newer edits.
         ts: Option<Timestamp>,
 
+        /// What each cell held before, in `at.cells()` order. Undo data; empty from a peer.
         #[bitcode(skip)]
-        prev: Box<Option<CellInput>>,
+        prev: Vec<Option<CellInput>>,
     },
     /// The listed attributes of the own formatting of every cell `at` names.
     /// To clear single style property is to set it to default value.
@@ -1653,28 +1694,35 @@ mod test {
         vec![
             Patch::SetCellValue {
                 sheet: 7,
-                at: (key(1), key(3)),
+                at: CellTarget::Cell((key(1), key(3))),
                 value: Some(CellInput::Text("hi".to_string())),
                 ts: None,
-                prev: Box::default(),
+                prev: Vec::new(),
             },
             Patch::SetCellValue {
                 sheet: 7,
-                at: (key(1), key(3)),
+                at: CellTarget::Cell((key(1), key(3))),
                 value: Some(CellInput::Array(formula())),
                 ts: None,
-                prev: Box::default(),
+                prev: Vec::new(),
             },
             Patch::SetCellValue {
                 sheet: 7,
-                at: (key(1), key(3)),
+                at: CellTarget::Cell((key(1), key(3))),
                 value: Some(CellInput::Cse {
                     formula: formula(),
                     width: 2,
                     height: 3,
                 }),
                 ts: None,
-                prev: Box::default(),
+                prev: Vec::new(),
+            },
+            Patch::SetCellValue {
+                sheet: 7,
+                at: CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3)])),
+                value: None,
+                ts: None,
+                prev: Vec::new(),
             },
             Patch::SetCellStyle {
                 sheet: 7,
@@ -1890,6 +1938,40 @@ mod test {
             deleted(&insert(vec![virtual_key(1), session(3), virtual_key(2)])),
             [[session(3)], [session(3)]]
         );
+    }
+
+    #[test]
+    fn invert_value_block() {
+        let text = |s: &str| Some(CellInput::Text(s.to_string()));
+        let at = CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3), key(4)]));
+        // Rows outer: (1, 3), (1, 4), (2, 3), (2, 4).
+        let clear = vec![Patch::SetCellValue {
+            sheet: 7,
+            at,
+            value: None,
+            ts: None,
+            prev: vec![text("a"), text("b"), text("a"), None],
+        }];
+        let restore = |at, value, cells| Patch::SetCellValue {
+            sheet: 7,
+            at,
+            value,
+            ts: None,
+            prev: vec![None; cells],
+        };
+        let a = CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3)]));
+        assert_eq!(
+            invert_patches(&clear),
+            [
+                restore(a, text("a"), 2),
+                restore(CellTarget::Cell((key(1), key(4))), text("b"), 1),
+                restore(CellTarget::Cell((key(2), key(4))), None, 1),
+            ]
+        );
+
+        // Off the wire there is no undo data: nothing to invert.
+        let decoded = decode_patches(&encode_patches(&clear).unwrap()).unwrap();
+        assert!(invert_patches(&decoded).is_empty());
     }
 
     #[test]

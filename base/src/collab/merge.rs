@@ -3,7 +3,7 @@
 use crate::collab::fractional_index::{FractionalIndex, FractionalKey};
 use crate::collab::log::Timestamp;
 use crate::collab::model::{CollabModel, StableCellAddress, StableRange};
-use crate::collab::patch::{group_cell_styles, Patch, Property};
+use crate::collab::patch::{group_cell_styles, group_cell_values, CellTarget, Patch, Property};
 use crate::expressions::types::Area;
 use crate::merged_cells::{merge_across_ranges, merge_down_ranges};
 use crate::types::{Alignment, Cell, HorizontalAlignment};
@@ -207,10 +207,10 @@ impl CollabModel<'_> {
                 }
                 Some(_) => patches.push(Patch::SetCellValue {
                     sheet: id,
-                    at: anchor.clone(),
+                    at: CellTarget::Cell(anchor.clone()),
                     value: self.cell_input(i, &source),
                     ts: None,
-                    prev: Box::new(self.cell_input(i, &anchor)),
+                    prev: vec![self.cell_input(i, &anchor)],
                 }),
                 None => {}
             }
@@ -226,6 +226,8 @@ impl CollabModel<'_> {
             }
         }
 
+        let mut clears = Vec::new();
+        let mut links = Vec::new();
         for r in row..row + height {
             for c in column..column + width {
                 let at = at_of(r, c);
@@ -233,16 +235,10 @@ impl CollabModel<'_> {
                     continue;
                 }
                 if self.workbook.worksheets[i].cell(r, c).is_some() {
-                    patches.push(Patch::SetCellValue {
-                        sheet: id,
-                        at: at.clone(),
-                        value: None,
-                        ts: None,
-                        prev: Box::new(self.cell_input(i, &at)),
-                    });
+                    clears.push((at.clone(), None, self.cell_input(i, &at)));
                 }
                 if let Some(link) = self.workbook.worksheets[i].index.links.get(&at).cloned() {
-                    patches.push(Patch::SetCellLink {
+                    links.push(Patch::SetCellLink {
                         sheet: id,
                         at,
                         link: None,
@@ -251,6 +247,8 @@ impl CollabModel<'_> {
                 }
             }
         }
+        patches.extend(group_cell_values(id, clears));
+        patches.extend(links);
 
         let mut writes = Vec::with_capacity((width * height) as usize);
         for r in row..row + height {
@@ -520,6 +518,59 @@ mod tests {
         assert_eq!(shapes.iter().map(|(_, cells)| cells).sum::<usize>(), 16);
         assert!(shapes.contains(&(true, 4)), "{shapes:?}");
         assert_eq!(shapes.len(), 9);
+    }
+
+    #[test]
+    fn merge_clears_values_as_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        // B2 holds the content and a link; the other cells hold a style only, C1 nothing.
+        for (row, column) in [(1, 2), (2, 1), (2, 3), (3, 1), (3, 2), (3, 3)] {
+            a.update_range_style(&area(row, column, 1, 1), "font.b", "true")
+                .unwrap();
+        }
+        a.set_user_input(0, 2, 2, "x".to_string()).unwrap();
+        let link = crate::types::Link::External {
+            target: "https://ironcalc.com".to_string(),
+            tooltip: None,
+        };
+        a.set_cell_link(0, 2, 2, link.clone()).unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, &a.flush());
+        let contents = |m: &CollabModel<'_>| {
+            let cells = (1..=3).flat_map(|row| (1..=3).map(move |col| (row, col)));
+            let shown = cells.map(|(row, col)| m.get_localized_cell_content(0, row, col));
+            shown.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let before = contents(&a);
+
+        a.merge_cells(&area(1, 1, 3, 3)).unwrap();
+        let commits = a.flush();
+        // C1 holds nothing: column B has rows 1..=3, columns A and C share rows 2..=3.
+        let values: Vec<(bool, usize)> = (commits[0].patches.iter())
+            .filter_map(|p| match p {
+                Patch::SetCellValue {
+                    at, value: None, ..
+                } => Some((matches!(at, CellTarget::Block(..)), at.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, [(true, 3), (true, 4)]);
+        assert_eq!(a.get_cell_link(0, 2, 2), Ok(None));
+        deliver(&mut b, &commits);
+        converged(&a, &b);
+
+        let merged = contents(&a);
+        let undo = invert_patches(&commits[0].patches);
+        a.commit_local(undo.clone());
+        assert_eq!(contents(&a), before);
+        assert_eq!(a.get_cell_link(0, 2, 2), Ok(Some(link)));
+        deliver(&mut b, &a.flush());
+        converged(&a, &b);
+        a.commit_local(invert_patches(&undo));
+        assert_eq!(contents(&a), merged);
+        deliver(&mut b, &a.flush());
+        converged(&a, &b);
     }
 
     #[test]

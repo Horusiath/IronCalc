@@ -22,11 +22,11 @@ use crate::collab::model::{
 };
 use crate::collab::naming::{defined_name_id, stable_id};
 use crate::collab::patch::{
-    group_cell_styles, CellInput, CellTarget, CfProperty, ColState, ColumnSnapshot,
-    ConditionalFormatState, DefinedNameBody, DefinedNameId, DefinedNameProperty, NamedStyle,
-    NamedStyleId, NamedStyleProperty, Patch, PropKind, Property, RowSnapshot, RowState, SeedCell,
-    SeedValue, SheetContent, SheetId, SheetIndexSeed, SheetPropKind, SheetProperty, SheetRestore,
-    StableCfRule, StyleWrite, WorkbookPropKind, WorkbookProperty,
+    group_cell_styles, group_cell_values, CellInput, CellTarget, CfProperty, ColState,
+    ColumnSnapshot, ConditionalFormatState, DefinedNameBody, DefinedNameId, DefinedNameProperty,
+    NamedStyle, NamedStyleId, NamedStyleProperty, Patch, PropKind, Property, RowSnapshot, RowState,
+    SeedCell, SeedValue, SheetContent, SheetId, SheetIndexSeed, SheetPropKind, SheetProperty,
+    SheetRestore, StableCfRule, StyleWrite, ValueWrite, WorkbookPropKind, WorkbookProperty,
 };
 use crate::constants::{
     COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, LAST_COLUMN, LAST_ROW,
@@ -60,7 +60,7 @@ pub(crate) const DEFAULT_SHEET_ID: SheetId = 1;
 /// The writes of a clear cell request, kept by kind so the style writes pack once.
 #[derive(Default)]
 struct ClearWrites {
-    values: Vec<Patch>,
+    values: Vec<ValueWrite>,
     styles: Vec<StyleWrite>,
     links: Vec<Patch>,
 }
@@ -68,7 +68,7 @@ struct ClearWrites {
 impl ClearWrites {
     /// Every value tombstone first: it takes the cell, and the style written after restores it.
     fn into_patches(self, id: SheetId) -> Vec<Patch> {
-        let mut patches = self.values;
+        let mut patches = group_cell_values(id, self.values);
         patches.extend(group_cell_styles(id, self.styles));
         patches.extend(self.links);
         patches
@@ -582,10 +582,10 @@ impl CollabModel<'_> {
                 let prev = self.cell_input(i, &at);
                 patches.push(Patch::SetCellValue {
                     sheet: id,
-                    at: at.clone(),
+                    at: CellTarget::Cell(at.clone()),
                     value: Some(input),
                     ts: None,
-                    prev: Box::new(prev),
+                    prev: vec![prev],
                 });
                 patches.extend(self.style_patch(i, id, at, &style));
                 Ok(patches)
@@ -705,13 +705,7 @@ impl CollabModel<'_> {
                 .collect();
             (props.clone(), props)
         };
-        out.values.push(Patch::SetCellValue {
-            sheet: id,
-            at: at.clone(),
-            value: None,
-            ts: None,
-            prev: Box::new(prev),
-        });
+        out.values.push((at.clone(), None, prev));
         if let Some(link) = self.workbook.worksheets[i].index.links.get(&at) {
             out.links.push(Patch::SetCellLink {
                 sheet: id,
@@ -829,10 +823,10 @@ impl CollabModel<'_> {
         };
         Some(Patch::SetCellValue {
             sheet: sheet.sheet_id,
-            at: at.clone(),
+            at: CellTarget::Cell(at.clone()),
             value: Some(value),
             ts: None,
-            prev: Box::new(self.cell_input(i, at)),
+            prev: vec![self.cell_input(i, at)],
         })
     }
 
@@ -5447,13 +5441,11 @@ mod test {
         commit.patches.iter().filter(|p| kind(p)).count()
     }
 
-    fn style_targets(commit: &Commit) -> Vec<&CellTarget> {
-        (commit.patches.iter())
-            .filter_map(|p| match p {
-                Patch::SetCellStyle { at, .. } => Some(at),
-                _ => None,
-            })
-            .collect()
+    fn style_targets(commit: &Commit) -> impl Iterator<Item = &CellTarget> {
+        (commit.patches.iter()).filter_map(|p| match p {
+            Patch::SetCellStyle { at, .. } => Some(at),
+            _ => None,
+        })
     }
 
     #[test]
@@ -5473,7 +5465,7 @@ mod test {
         let commits = a.flush();
         // A1's `prev` differs, so it is a group of its own; column A then holds rows 2..=100 only.
         let targets = style_targets(&commits[0]);
-        let shapes: Vec<(bool, usize)> = (targets.iter())
+        let shapes: Vec<(bool, usize)> = targets
             .map(|t| (matches!(t, CellTarget::Block(..)), t.len()))
             .collect();
         assert_eq!(shapes, [(false, 1), (true, 400), (true, 99)]);
@@ -5498,7 +5490,7 @@ mod test {
             .unwrap();
         let commits = a.flush();
         assert!(matches!(
-            style_targets(commits.last().unwrap()).as_slice(),
+            style_targets(commits.last().unwrap()).collect::<Vec<_>>()[..],
             [CellTarget::Cell(_)]
         ));
     }
@@ -5522,13 +5514,39 @@ mod test {
         }
     }
 
-    /// `(is_block, cells)` of every style target in a commit, sorted.
-    fn style_shapes(commit: &Commit) -> Vec<(bool, usize)> {
-        let mut shapes: Vec<(bool, usize)> = (style_targets(commit).iter())
+    /// `(is_block, cells)` of every target, sorted.
+    fn shapes<'a>(targets: impl Iterator<Item = &'a CellTarget>) -> Vec<(bool, usize)> {
+        let mut shapes: Vec<(bool, usize)> = targets
             .map(|t| (matches!(t, CellTarget::Block(..)), t.len()))
             .collect();
         shapes.sort();
         shapes
+    }
+
+    fn style_shapes(commit: &Commit) -> Vec<(bool, usize)> {
+        shapes(style_targets(commit))
+    }
+
+    fn value_targets(patches: &[Patch]) -> impl Iterator<Item = &CellTarget> {
+        (patches.iter()).filter_map(|p| match p {
+            Patch::SetCellValue { at, .. } => Some(at),
+            _ => None,
+        })
+    }
+
+    fn value_shapes(commit: &Commit) -> Vec<(bool, usize)> {
+        shapes(value_targets(&commit.patches))
+    }
+
+    /// Where every cell the value patches name sits on sheet 0, sorted.
+    fn value_cells(a: &CollabModel<'_>, commit: &Commit) -> Vec<(i32, i32)> {
+        let sheet = &a.workbook.worksheets[0];
+        let mut cells: Vec<(i32, i32)> = value_targets(&commit.patches)
+            .flat_map(|t| t.cells())
+            .map(|at| sheet.ordinal(&at).unwrap())
+            .collect();
+        cells.sort();
+        cells
     }
 
     /// Undoes `commit` on `a`, checks it lands on `before`, and redoes it.
@@ -5599,7 +5617,9 @@ mod test {
     fn range_clear_emits_blocks() {
         let mut a = styled_sheet(&area(1, 1, 5, 20));
         for row in 1..=20 {
-            for column in 1..=5 {
+            a.set_user_input(0, row, 1, row.to_string()).unwrap();
+            a.set_user_input(0, row, 2, format!("=A{row}*2")).unwrap();
+            for column in 3..=5 {
                 a.set_user_input(0, row, column, "x".to_string()).unwrap();
             }
         }
@@ -5624,13 +5644,17 @@ mod test {
                 style_shapes(&commits[0]),
                 [(false, 1), (true, 19), (true, 80)]
             );
-            let values = count(&commits[0], |p| matches!(p, Patch::SetCellValue { .. }));
-            assert_eq!(values, 100);
+            assert_eq!(value_shapes(&commits[0]), [(true, 100)]);
             // Every tombstone ahead of the styles, as a tombstone takes its cell's style along.
             let first_style = patches
                 .iter()
                 .position(|p| matches!(p, Patch::SetCellStyle { .. }));
-            assert_eq!(first_style, Some(values));
+            assert_eq!(first_style, Some(1));
+            // Restores group by what the cells held: the "x" cells share one.
+            let undo = invert_patches(patches);
+            let restores = shapes(value_targets(&undo));
+            assert_eq!(restores.iter().map(|(_, cells)| cells).sum::<usize>(), 100);
+            assert!(restores.contains(&(true, 60)), "{restores:?}");
             assert!(matches!(patches.last(), Some(Patch::SetCellLink { .. })));
             assert_eq!(a.get_formatted_cell_value(0, 5, 3), Ok(String::new()));
             assert_eq!(a.get_cell_link(0, 3, 3), Ok(None));
@@ -5640,12 +5664,16 @@ mod test {
             assert_eq!(b.workbook, a.workbook);
             undo_redo(&mut a, &commits[0], &before);
             a.commit_local(invert_patches(&commits[0].patches));
+            assert_eq!(projection(&a), before);
             assert_eq!(a.get_cell_link(0, 3, 3), Ok(Some(link.clone())));
             deliver(&mut b, 1, &a.flush());
+            assert_eq!(b.workbook, a.workbook);
         }
 
         a.cell_clear_all(0, 2, 2).unwrap();
-        assert_eq!(style_shapes(&a.flush()[0]), [(false, 1)]);
+        let commits = a.flush();
+        assert_eq!(style_shapes(&commits[0]), [(false, 1)]);
+        assert_eq!(value_shapes(&commits[0]), [(false, 1)]);
     }
 
     #[test]
@@ -5655,15 +5683,22 @@ mod test {
         for (row, column) in [(1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2), (2, 3)] {
             a.set_user_input(0, row, column, "x".to_string()).unwrap();
         }
-        a.flush();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
         let before = projection(&a);
         a.range_clear_all(&area(1, 1, 3, 4)).unwrap();
         let commits = a.flush();
-        let values = count(&commits[0], |p| matches!(p, Patch::SetCellValue { .. }));
-        assert_eq!(values, 7);
+        // C1 and C3 hold nothing: column C is a block of its own, and they are not named.
+        assert_eq!(value_shapes(&commits[0]), [(false, 1), (true, 6)]);
+        let held = [(1, 1), (1, 2), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2)];
+        assert_eq!(value_cells(&a, &commits[0]), held);
         assert_eq!(style_shapes(&commits[0]), [(false, 1), (true, 6)]);
         assert_eq!(a.workbook.worksheets[0].index.cols.len(), 3);
+        deliver(&mut b, 1, &commits);
+        assert_eq!(b.workbook, a.workbook);
         undo_redo(&mut a, &commits[0], &before);
+        deliver(&mut b, 1, &a.flush());
+        assert_eq!(b.workbook, a.workbook);
     }
 
     #[test]
@@ -5678,12 +5713,17 @@ mod test {
         let before = projection(&a);
         a.set_user_array_formula(0, 1, 1, 2, 4, "=1").unwrap();
         let commits = a.flush();
-        let mut blocks: Vec<usize> = (style_targets(&commits[0]).iter())
+        let mut blocks: Vec<usize> = style_targets(&commits[0])
             .filter(|t| matches!(t, CellTarget::Block(..)))
             .map(|t| t.len())
             .collect();
         blocks.sort();
         assert_eq!(blocks, [3, 4]);
+        // The anchor's formula, then the covered cells' tombstones.
+        assert_eq!(
+            value_shapes(&commits[0]),
+            [(false, 1), (true, 3), (true, 4)]
+        );
         for (row, column) in [(3, 1), (1, 2)] {
             assert!(!a.get_style_for_cell(0, row, column).unwrap().quote_prefix);
         }
@@ -6474,10 +6514,10 @@ mod test {
         assert_eq!(commits.len(), 1); // one user action, one commit
         let clear = &commits[0];
         // Only the four cells the sheet holds are written, and nothing is materialized for the rest.
-        assert_eq!(count(clear, |p| matches!(p, Patch::SetCellValue { .. })), 4);
+        assert_eq!(value_shapes(clear), [(true, 4)]);
         // A1 and A2 write back the same default style, so they share a block.
         assert_eq!(count(clear, |p| matches!(p, Patch::SetCellStyle { .. })), 3);
-        assert_eq!(clear.patches.len(), 7);
+        assert_eq!(clear.patches.len(), 4);
         assert_eq!(a.workbook.worksheets[0].index.rows.len(), 2);
 
         // Contents gone, formatting kept.
@@ -6499,7 +6539,8 @@ mod test {
         a.range_clear_all(&area(1, 1, 2, 4)).unwrap();
         let commits = a.flush();
         assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].patches.len(), 4);
+        // One tombstone block over B1:B2, one style write per old style.
+        assert_eq!(commits[0].patches.len(), 3);
         assert_eq!(a.get_cell_style_or_none(0, 1, 2), Ok(None));
         assert_eq!(a.get_cell_style_or_none(0, 2, 2), Ok(None));
         // Nothing left in the range at all — only C1 survives.

@@ -1368,16 +1368,18 @@ impl CollabModel<'_> {
                     return Ok(());
                 };
                 let ts = at_ts.as_ref().unwrap_or(ts);
-                let sheet = &mut self.workbook.worksheets[i];
-                let dead = touch_cell(sheet, at, ts.hlc);
-                // A dead or hidden write leaves no guard: a delete zeroes the guards it dominates.
-                let Some(row) = sheet.guard_row(at).filter(|_| !dead) else {
-                    return Ok(());
-                };
-                if !(sheet.index.registers.cells).wins_value(&at.1, row, ts) {
-                    return Ok(());
+                for at in at.cells() {
+                    let sheet = &mut self.workbook.worksheets[i];
+                    let dead = touch_cell(sheet, &at, ts.hlc);
+                    // A dead or hidden write leaves no guard: a delete zeroes those it dominates.
+                    let Some(row) = sheet.guard_row(&at).filter(|_| !dead) else {
+                        continue;
+                    };
+                    if !(sheet.index.registers.cells).wins_value(&at.1, row, ts) {
+                        continue;
+                    }
+                    self.write_cell(i, &at, value.as_ref());
                 }
-                self.write_cell(i, at, value.as_ref());
             }
             Patch::SetCellStyle {
                 sheet,
@@ -2539,38 +2541,38 @@ mod test {
             vec![
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     value: Some(CellInput::Number(41.0)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[1].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[1].clone())),
                     value: Some(CellInput::Text("hello".to_string())),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[1].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[1].clone(), cols[0].clone())),
                     value: Some(CellInput::Formula(formula)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[2].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[2].clone(), cols[0].clone())),
                     value: Some(CellInput::Boolean(true)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[2].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[2].clone(), cols[0].clone())),
                     value: None,
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
             ],
         );
@@ -2815,10 +2817,10 @@ mod test {
             vec![
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     value: Some(CellInput::Number(0.0)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::SetSheetProperty {
                     sheet: SHEET,
@@ -2844,14 +2846,52 @@ mod test {
             Hlc::now(),
             vec![Patch::SetCellValue {
                 sheet: 999,
-                at: (rows[0].clone(), cols[0].clone()),
+                at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                 value: Some(CellInput::Number(1.0)),
                 ts: None,
-                prev: Box::default(),
+                prev: Vec::new(),
             }],
         )
         .deliver(&mut model);
         assert_eq!(model.workbook, before);
+    }
+
+    #[test]
+    fn degenerate_value_blocks_from_a_peer() {
+        use crate::collab::codec::KeyList;
+        use crate::collab::patch::{decode_patches, encode_patches};
+
+        let rows: Vec<FractionalKey> = (1..=3).map(virtual_key).collect();
+        let cols: Vec<FractionalKey> = (1..=3).map(virtual_key).collect();
+        let (mut a, mut b) = (CollabModel::new(1), CollabModel::new(2));
+        let genesis = genesis(&rows, &cols);
+        genesis.deliver(&mut a);
+        genesis.deliver(&mut b);
+        let write = |at| Patch::SetCellValue {
+            sheet: SHEET,
+            at,
+            value: Some(CellInput::Number(7.0)),
+            ts: None,
+            prev: Vec::new(),
+        };
+        let block = |r: &[FractionalKey], c: &[FractionalKey]| {
+            CellTarget::Block(KeyList(r.to_vec()), KeyList(c.to_vec()))
+        };
+        let hlc = Hlc::now();
+        let at = CellTarget::Cell((rows[1].clone(), cols[2].clone()));
+        Commit::new(1, hlc, vec![write(at)]).deliver(&mut a);
+        let patches = [
+            write(block(&rows[1..2], &cols[2..3])),
+            write(block(&[], &cols)),
+            write(block(&rows, &[])),
+        ];
+        let wire = decode_patches(&encode_patches(&patches).unwrap()).unwrap();
+        Commit::new(1, hlc, wire).deliver(&mut b);
+        assert_eq!(
+            cell(&b, &rows[1], &cols[2]),
+            Some(Cell::NumberCell { v: 7.0, s: 0 })
+        );
+        assert_eq!(b.workbook, a.workbook);
     }
 
     #[test]
@@ -2866,10 +2906,10 @@ mod test {
             for col in &cols {
                 patches.push(Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (row.clone(), col.clone()),
+                    at: CellTarget::Cell((row.clone(), col.clone())),
                     value: Some(CellInput::Text(format!("{row:?}/{col:?}"))),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 });
             }
         }
@@ -2992,10 +3032,10 @@ mod test {
             vec![
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     value: Some(CellInput::Number(1.0)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::MoveRows {
                     sheet: SHEET,
@@ -3011,10 +3051,10 @@ mod test {
                 // peer that never saw the write would legitimately lack the entry.
                 Patch::SetCellValue {
                     sheet: doomed,
-                    at: (rows[1].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[1].clone(), cols[0].clone())),
                     value: Some(CellInput::Number(99.0)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
             ],
         );
@@ -3025,10 +3065,10 @@ mod test {
                 // Same register, same stamp: the session breaks the tie, identically everywhere.
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     value: Some(CellInput::Number(2.0)),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::MoveRows {
                     sheet: SHEET,
@@ -3219,10 +3259,10 @@ mod test {
             vec![
                 Patch::SetCellValue {
                     sheet: SHEET,
-                    at: (rows[0].clone(), cols[0].clone()),
+                    at: CellTarget::Cell((rows[0].clone(), cols[0].clone())),
                     value: Some(CellInput::Text("kept".to_string())),
                     ts: None,
-                    prev: Box::default(),
+                    prev: Vec::new(),
                 },
                 Patch::SetCellStyle {
                     sheet: SHEET,
@@ -3250,10 +3290,10 @@ mod test {
             Hlc::now(),
             vec![Patch::SetCellValue {
                 sheet: SHEET,
-                at: (rows[1].clone(), cols[1].clone()),
+                at: CellTarget::Cell((rows[1].clone(), cols[1].clone())),
                 value: Some(CellInput::Number(7.0)),
                 ts: None,
-                prev: Box::default(),
+                prev: Vec::new(),
             }],
         );
         let mut restored = restored;

@@ -1543,32 +1543,34 @@ impl CollabModel<'_> {
                     }
                 }
             }
-            Patch::MoveRows { sheet, moves, .. } => {
+            Patch::MoveRows {
+                sheet, from, to, ..
+            } => {
                 let Some(i) = self.sheet_index(*sheet) else {
                     return Ok(());
                 };
                 let sheet = &mut self.workbook.worksheets[i];
                 Stable::drop_spills(sheet);
-                for (source, dest) in moves {
+                for (source, dest) in from.0.iter().zip(&to.0) {
                     sheet.index.rows.apply_move(source, dest.clone(), ts.hlc);
                 }
                 sheet.apply_reorder(Axis::Rows);
                 // A move revives a hidden row.
                 if !sheet.index.hidden_rows.is_empty() {
-                    let sources: Vec<FractionalKey> =
-                        moves.iter().map(|(s, _)| s.clone()).collect();
-                    for key in identities(&sheet.index.rows, &sources) {
+                    for key in identities(&sheet.index.rows, from) {
                         unhide_row(sheet, &key);
                     }
                 }
             }
-            Patch::MoveColumns { sheet, moves, .. } => {
+            Patch::MoveColumns {
+                sheet, from, to, ..
+            } => {
                 let Some(i) = self.sheet_index(*sheet) else {
                     return Ok(());
                 };
                 let sheet = &mut self.workbook.worksheets[i];
                 Stable::drop_spills(sheet);
-                for (source, dest) in moves {
+                for (source, dest) in from.0.iter().zip(&to.0) {
                     sheet.index.cols.apply_move(source, dest.clone(), ts.hlc);
                 }
                 sheet.apply_reorder(Axis::Columns);
@@ -2519,11 +2521,11 @@ mod test {
                 },
                 Patch::InsertRows {
                     sheet: SHEET,
-                    keys: rows.to_vec(),
+                    keys: rows.iter().collect(),
                 },
                 Patch::InsertColumns {
                     sheet: SHEET,
-                    keys: cols.to_vec(),
+                    keys: cols.iter().collect(),
                 },
             ],
         )
@@ -2931,7 +2933,8 @@ mod test {
             Hlc::now(),
             vec![Patch::MoveRows {
                 sheet: SHEET,
-                moves: vec![(rows[0].clone(), dest.clone())],
+                from: KeyList(smallvec![rows[0].clone()]),
+                to: KeyList(smallvec![dest.clone()]),
                 prev: vec![],
             }],
         ));
@@ -2941,12 +2944,12 @@ mod test {
             vec![
                 Patch::DeleteRows {
                     sheet: SHEET,
-                    keys: vec![rows[1].clone()],
+                    keys: KeyList(smallvec![rows[1].clone()]),
                     prev: Vec::new(),
                 },
                 Patch::DeleteColumns {
                     sheet: SHEET,
-                    keys: vec![cols[1].clone()],
+                    keys: KeyList(smallvec![cols[1].clone()]),
                     prev: Vec::new(),
                 },
             ],
@@ -3010,11 +3013,11 @@ mod test {
                 },
                 Patch::InsertRows {
                     sheet: SHEET,
-                    keys: rows.clone(),
+                    keys: rows.iter().collect(),
                 },
                 Patch::InsertColumns {
                     sheet: SHEET,
-                    keys: cols.clone(),
+                    keys: cols.iter().collect(),
                 },
                 Patch::AddSheet {
                     id: doomed,
@@ -3024,11 +3027,11 @@ mod test {
                 },
                 Patch::InsertRows {
                     sheet: doomed,
-                    keys: rows.clone(),
+                    keys: rows.iter().collect(),
                 },
                 Patch::InsertColumns {
                     sheet: doomed,
-                    keys: cols.clone(),
+                    keys: cols.iter().collect(),
                 },
             ],
         );
@@ -3048,7 +3051,8 @@ mod test {
                 },
                 Patch::MoveRows {
                     sheet: SHEET,
-                    moves: vec![(rows[0].clone(), minted(&[0x00, 0x09], 1))],
+                    from: KeyList(smallvec![rows[0].clone()]),
+                    to: KeyList(smallvec![minted(&[0x00, 0x09], 1)]),
                     prev: vec![],
                 },
                 Patch::SetSheetProperty {
@@ -3081,7 +3085,8 @@ mod test {
                 },
                 Patch::MoveRows {
                     sheet: SHEET,
-                    moves: vec![(rows[0].clone(), minted(&[0x00, 0x03], 2))],
+                    from: KeyList(smallvec![rows[0].clone()]),
+                    to: KeyList(smallvec![minted(&[0x00, 0x03], 2)]),
                     prev: vec![],
                 },
                 Patch::SetSheetProperty {

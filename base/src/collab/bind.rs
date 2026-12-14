@@ -11,6 +11,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use crate::collab::codec::KeyList;
 use crate::collab::formula::{StableAxisRef, StableFormula, StableRef, StableSheetRef};
 use crate::collab::fractional_index::FractionalIndex;
 use crate::collab::fractional_key::FractionalKey;
@@ -301,7 +302,10 @@ impl CollabModel<'_> {
             if keys.is_empty() {
                 continue;
             }
-            patches.push(Patch::InsertRows { sheet, keys });
+            patches.push(Patch::InsertRows {
+                sheet,
+                keys: KeyList(keys.into()),
+            });
         }
         for (&sheet_idx, &col_idx) in plan.cols.iter() {
             let (Some(index), Some(sheet)) = (self.indexes(sheet_idx), self.sheet_id_at(sheet_idx))
@@ -312,7 +316,10 @@ impl CollabModel<'_> {
             if keys.is_empty() {
                 continue;
             }
-            patches.push(Patch::InsertColumns { sheet, keys });
+            patches.push(Patch::InsertColumns {
+                sheet,
+                keys: KeyList(keys.into()),
+            });
         }
         patches
     }

@@ -108,10 +108,9 @@ pub fn decode_patches(bytes: &[u8]) -> Result<Vec<Patch>, DynError> {
 /// A delete's cell and row restores apply at the undo's own stamp: at the captured one they would
 /// be dead under the delete they undo.
 /// The keys of an insert its author minted, which are the ones its inverse may delete.
-fn inserted_by_a_session(keys: &[FractionalKey]) -> Vec<FractionalKey> {
+fn inserted_by_a_session(keys: &KeyList) -> KeyList {
     keys.iter()
         .filter(|key| virtual_ordinal(key).is_none()) // non-virtual keys
-        .cloned()
         .collect()
 }
 
@@ -399,33 +398,37 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                 }
                 out.extend(group_cell_styles(*sheet, styles));
             }
-            Patch::MoveRows { sheet, moves, prev } => {
-                if prev.len() != moves.len() {
+            Patch::MoveRows {
+                sheet,
+                from,
+                to,
+                prev,
+            } => {
+                if prev.len() != from.len() {
                     continue; // came off the wire: no undo data
                 }
                 out.push(Patch::MoveRows {
                     sheet: *sheet,
-                    moves: moves
-                        .iter()
-                        .zip(prev)
-                        .map(|((id, _), held)| (id.clone(), held.clone()))
-                        .collect(),
+                    from: from.clone(),
+                    to: prev.iter().collect(),
                     // The forward destinations, so inverting the inverse moves them forward again.
-                    prev: moves.iter().map(|(_, dest)| dest.clone()).collect(),
+                    prev: to.to_vec(),
                 });
             }
-            Patch::MoveColumns { sheet, moves, prev } => {
-                if prev.len() != moves.len() {
+            Patch::MoveColumns {
+                sheet,
+                from,
+                to,
+                prev,
+            } => {
+                if prev.len() != from.0.len() {
                     continue;
                 }
                 out.push(Patch::MoveColumns {
                     sheet: *sheet,
-                    moves: moves
-                        .iter()
-                        .zip(prev)
-                        .map(|((id, _), held)| (id.clone(), held.clone()))
-                        .collect(),
-                    prev: moves.iter().map(|(_, dest)| dest.clone()).collect(),
+                    from: from.clone(),
+                    to: prev.iter().collect(),
+                    prev: to.to_vec(),
                 });
             }
             Patch::AddSheet {
@@ -659,23 +662,24 @@ pub enum Patch {
     // ---- Rows ----
     InsertRows {
         sheet: SheetId,
-        keys: Vec<FractionalKey>,
+        keys: KeyList,
     },
     DeleteRows {
         sheet: SheetId,
-        keys: Vec<FractionalKey>,
+        keys: KeyList,
 
         #[bitcode(skip)]
         prev: Vec<RowSnapshot>,
     },
-    /// `(source identity, destination key)` pairs, both minted by the author. Minting is
-    /// session-dependent, so destinations travel in the patch: every replica applies the keys it is
-    /// given rather than minting its own.
+    /// Moves `from[i]` (source identity) to `to[i]` (destination key): two aligned lists, both
+    /// minted by the author. Minting is session-dependent, so destinations travel in the patch:
+    /// every replica applies the keys it is given rather than minting its own.
     MoveRows {
         sheet: SheetId,
-        moves: Vec<(FractionalKey, FractionalKey)>,
+        from: KeyList,
+        to: KeyList,
 
-        /// The key each element held before the move, aligned with `moves` — what the inverse files
+        /// The key each element held before the move, aligned with `from` — what the inverse files
         /// it back to.
         #[bitcode(skip)]
         prev: Vec<FractionalKey>,
@@ -698,21 +702,22 @@ pub enum Patch {
     // ---- Columns ----
     InsertColumns {
         sheet: SheetId,
-        keys: Vec<FractionalKey>,
+        keys: KeyList,
     },
     DeleteColumns {
         sheet: SheetId,
-        keys: Vec<FractionalKey>,
+        keys: KeyList,
 
         #[bitcode(skip)]
         prev: Vec<ColumnSnapshot>,
     },
-    /// `(source identity, destination key)` pairs — see [`Patch::MoveRows`].
+    /// Aligned `from` / `to` lists — see [`Patch::MoveRows`].
     MoveColumns {
         sheet: SheetId,
-        moves: Vec<(FractionalKey, FractionalKey)>,
+        from: KeyList,
+        to: KeyList,
 
-        /// The key each element held before the move, aligned with `moves` — what the inverse files
+        /// The key each element held before the move, aligned with `from` — what the inverse files
         /// it back to.
         #[bitcode(skip)]
         prev: Vec<FractionalKey>,
@@ -1777,16 +1782,17 @@ mod test {
             },
             Patch::InsertRows {
                 sheet: 7,
-                keys: vec![key(1), key(2)],
+                keys: KeyList(smallvec![key(1), key(2)]),
             },
             Patch::DeleteRows {
                 sheet: 7,
-                keys: vec![key(2)],
+                keys: KeyList(smallvec![key(2)]),
                 prev: Vec::new(),
             },
             Patch::MoveRows {
                 sheet: 7,
-                moves: vec![(key(1), key(5))],
+                from: KeyList(smallvec![key(1), key(2)]),
+                to: KeyList(smallvec![key(5), key(6)]),
                 prev: vec![],
             },
             Patch::SetRowProperty {
@@ -1799,16 +1805,17 @@ mod test {
             },
             Patch::InsertColumns {
                 sheet: 7,
-                keys: vec![key(3)],
+                keys: KeyList(smallvec![key(3)]),
             },
             Patch::DeleteColumns {
                 sheet: 7,
-                keys: vec![key(4)],
+                keys: KeyList(smallvec![key(4)]),
                 prev: Vec::new(),
             },
             Patch::MoveColumns {
                 sheet: 7,
-                moves: vec![(key(3), key(6))],
+                from: KeyList(smallvec![key(3)]),
+                to: KeyList(smallvec![key(6)]),
                 prev: vec![],
             },
             Patch::SetColumnSpan {
@@ -1940,18 +1947,19 @@ mod test {
                 .into_iter()
                 .map(|patch| match patch {
                     Patch::DeleteRows { keys, prev, .. } => {
-                        assert_eq!(prev.len(), keys.len());
-                        keys
+                        assert_eq!(prev.len(), keys.0.len());
+                        keys.to_vec()
                     }
                     Patch::DeleteColumns { keys, prev, .. } => {
-                        assert_eq!(prev.len(), keys.len());
-                        keys
+                        assert_eq!(prev.len(), keys.0.len());
+                        keys.to_vec()
                     }
                     other => panic!("wrong variant: {other:?}"),
                 })
                 .collect()
         };
         let insert = |keys: Vec<FractionalKey>| {
+            let keys = KeyList(keys.into());
             [
                 Patch::InsertRows {
                     sheet: 7,
@@ -2049,6 +2057,26 @@ mod test {
                 patch(both(), h(15.0), h(30.0)),
             ]
         );
+    }
+
+    #[test]
+    fn invert_move_keeps_lists_aligned() {
+        let list = |keys: &[u8]| KeyList(keys.iter().map(|&b| key(b)).collect());
+        let moved = |from: &[u8], to: &[u8], prev: &[u8]| Patch::MoveRows {
+            sheet: 7,
+            from: list(from),
+            to: list(to),
+            prev: prev.iter().map(|&b| key(b)).collect(),
+        };
+        // Rows 1, 2 held keys 3, 4 and move to 5, 6.
+        let forward = vec![moved(&[1, 2], &[5, 6], &[3, 4])];
+        let inverse = invert_patches(&forward);
+        assert_eq!(inverse, [moved(&[1, 2], &[3, 4], &[5, 6])]);
+        assert_eq!(invert_patches(&inverse), forward);
+        // Off the wire there is no undo data, so nothing to invert.
+        let decoded = decode_patches(&encode_patches(&forward).unwrap()).unwrap();
+        assert_eq!(decoded, [moved(&[1, 2], &[5, 6], &[])]);
+        assert!(invert_patches(&decoded).is_empty());
     }
 
     #[test]

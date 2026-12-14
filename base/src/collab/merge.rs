@@ -1,6 +1,7 @@
 //! Merged cells under stable addressing: a merge is one commit, a merged range is a register.
 
-use crate::collab::fractional_index::{FractionalIndex, FractionalKey};
+use crate::collab::codec::KeyList;
+use crate::collab::fractional_index::FractionalIndex;
 use crate::collab::log::Timestamp;
 use crate::collab::model::{CollabModel, StableCellAddress, StableRange};
 use crate::collab::patch::{group_cell_styles, group_cell_values, CellTarget, Patch, Property};
@@ -11,14 +12,10 @@ use std::cmp::Ordering;
 
 /// The keys of ordinals `first..=last` on `index`, and the tail keys that have to be inserted
 /// first for the whole span to be addressable.
-fn axis_keys(
-    index: &FractionalIndex,
-    first: i32,
-    last: i32,
-) -> (Vec<FractionalKey>, Vec<FractionalKey>) {
-    let planned = index.plan_virtual(last as usize);
+fn axis_keys(index: &FractionalIndex, first: i32, last: i32) -> (KeyList, KeyList) {
+    let planned = KeyList(index.plan_virtual(last as usize).into());
     let len = index.len() as i32;
-    let keys = (first..=last)
+    let keys: KeyList = (first..=last)
         .map(|o| match index.key(o as usize - 1) {
             Some(key) => key.clone(),
             None => planned[(o - len - 1) as usize].clone(),

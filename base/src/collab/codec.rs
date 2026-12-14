@@ -108,6 +108,7 @@ use bitcode::__private::{Buffer, Decoder, Encoder, View};
 use bitcode::{Decode, Encode};
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 
 /// Version written at the head of an encoded index. Bump it for any change to the layout above.
 pub const FORMAT_VERSION: u8 = 1;
@@ -332,6 +333,21 @@ pub fn decode_keys(input: &mut &[u8]) -> Result<KeyList, CodecError> {
 /// Row or column keys a patch names, coded with [`encode_keys`].
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct KeyList(pub smallvec::SmallVec<[FractionalKey; 1]>);
+
+impl Deref for KeyList {
+    type Target = [FractionalKey];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromIterator<FractionalKey> for KeyList {
+    fn from_iter<I: IntoIterator<Item = FractionalKey>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
 
 impl<'a> FromIterator<&'a FractionalKey> for KeyList {
     fn from_iter<I: IntoIterator<Item = &'a FractionalKey>>(iter: I) -> Self {

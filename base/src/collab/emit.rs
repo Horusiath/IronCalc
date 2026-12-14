@@ -54,7 +54,7 @@ use crate::types::{
 use crate::tz::Tz;
 use crate::user_model::update_style;
 use crate::utils as common;
-use smallvec::smallvec;
+use smallvec::{smallvec, SmallVec};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -191,6 +191,7 @@ impl CollabModel<'_> {
             None => {
                 let keys = index.rows.plan_virtual(row as usize);
                 let key = keys.last().cloned().expect("row is past the index");
+                let keys = KeyList(keys.into());
                 patches.push(Patch::InsertRows { sheet: id, keys });
                 key
             }
@@ -212,6 +213,7 @@ impl CollabModel<'_> {
             None => {
                 let keys = index.cols.plan_virtual(column as usize);
                 let key = keys.last().cloned().expect("column is past the index");
+                let keys = KeyList(keys.into());
                 patches.push(Patch::InsertColumns { sheet: id, keys });
                 key
             }
@@ -235,7 +237,7 @@ impl CollabModel<'_> {
         if !minted.is_empty() {
             patches.push(Patch::InsertRows {
                 sheet: id,
-                keys: minted.clone(),
+                keys: minted.iter().collect(),
             });
         }
         (start..=end)
@@ -261,7 +263,7 @@ impl CollabModel<'_> {
         if !minted.is_empty() {
             patches.push(Patch::InsertColumns {
                 sheet: id,
-                keys: minted.clone(),
+                keys: minted.iter().collect(),
             });
         }
         (start..=end)
@@ -2377,8 +2379,8 @@ fn stamped(
 impl CollabModel<'_> {
     /// The keys `count` rows or columns inserted at ordinal `at` take, together with whatever had
     /// to be materialized to reach that far. Empty when the axis has no room to name them.
-    fn insert_keys(index: &FractionalIndex, at: i32, count: i32) -> Vec<FractionalKey> {
-        index.plan_insert(at as usize - 1, count as usize)
+    fn insert_keys(index: &FractionalIndex, at: i32, count: i32) -> KeyList {
+        KeyList(index.plan_insert(at as usize - 1, count as usize).into())
     }
 
     /// The position keys of the `count` elements from ordinal `first`, and their identities. A
@@ -2387,11 +2389,12 @@ impl CollabModel<'_> {
         index: &FractionalIndex,
         first: i32,
         count: i32,
-    ) -> (Vec<FractionalKey>, Vec<FractionalKey>) {
-        (first - 1..first - 1 + count)
+    ) -> (KeyList, Vec<FractionalKey>) {
+        let (keys, ids) = (first - 1..first - 1 + count)
             .filter_map(|i| index.get(i as usize))
             .map(|e| (e.key.clone(), e.identity().clone()))
-            .unzip()
+            .unzip();
+        (KeyList(keys), ids)
     }
 
     /// Everything the rows `keys` (identities) name is about to lose, so that undo can put it back.
@@ -2866,22 +2869,25 @@ impl CollabModel<'_> {
         let (source, dest) = Self::move_span(row, row_count, delta);
         // `plan_move` rebuilds this same tail internally, deterministically, to plan over it.
         let keys = index.plan_virtual(target_last.max(row + row_count - 1) as usize);
-        let moves = index.plan_move(source, dest);
-        if moves.is_empty() {
+        let (from, to): (SmallVec<_>, SmallVec<_>) =
+            index.plan_move(source, dest).into_iter().unzip();
+        if from.is_empty() {
             return Err("Cannot move rows there".to_string());
         }
         // A row named past the tail holds nothing yet, so its inverse files it back onto its identity.
-        let prev = moves
+        let prev = from
             .iter()
-            .map(|(id, _)| index.held_key(id).unwrap_or_else(|| id.clone()))
+            .map(|id| index.held_key(id).unwrap_or_else(|| id.clone()))
             .collect();
         let mut patches = Vec::new();
         if !keys.is_empty() {
+            let keys = KeyList(keys.into());
             patches.push(Patch::InsertRows { sheet: id, keys });
         }
         patches.push(Patch::MoveRows {
             sheet: id,
-            moves,
+            from: KeyList(from),
+            to: KeyList(to),
             prev,
         });
         self.commit_local(patches);
@@ -2925,22 +2931,25 @@ impl CollabModel<'_> {
         let (source, dest) = Self::move_span(column, column_count, delta);
         // `plan_move` rebuilds this same tail internally, deterministically, to plan over it.
         let keys = index.plan_virtual(target_last.max(column + column_count - 1) as usize);
-        let moves = index.plan_move(source, dest);
-        if moves.is_empty() {
+        let (from, to): (SmallVec<_>, SmallVec<_>) =
+            index.plan_move(source, dest).into_iter().unzip();
+        if from.is_empty() {
             return Err("Cannot move columns there".to_string());
         }
         // A column named past the tail holds nothing yet, so its inverse files it back onto its identity.
-        let prev = moves
+        let prev = from
             .iter()
-            .map(|(id, _)| index.held_key(id).unwrap_or_else(|| id.clone()))
+            .map(|id| index.held_key(id).unwrap_or_else(|| id.clone()))
             .collect();
         let mut patches = Vec::new();
         if !keys.is_empty() {
+            let keys = KeyList(keys.into());
             patches.push(Patch::InsertColumns { sheet: id, keys });
         }
         patches.push(Patch::MoveColumns {
             sheet: id,
-            moves,
+            from: KeyList(from),
+            to: KeyList(to),
             prev,
         });
         self.commit_local(patches);

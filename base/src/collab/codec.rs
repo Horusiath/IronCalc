@@ -262,7 +262,7 @@ pub fn decode_entries(input: &mut &[u8]) -> Result<Vec<Entry>, CodecError> {
         return Ok(Vec::new());
     }
 
-    let keys = read_key_column(input, count)?;
+    let keys: Vec<_> = read_key_column(input, count)?;
     let moved_at = read_stamp_column(input, count)?;
     let removed_at = read_stamp_column(input, count)?;
     let touched_at = read_stamp_column(input, count)?;
@@ -321,17 +321,23 @@ pub fn encode_keys(keys: &[FractionalKey], out: &mut Vec<u8>) -> Result<(), Code
 }
 
 /// Reads what [`encode_keys`] wrote, advancing `input` past the bytes consumed.
-pub fn decode_keys(input: &mut &[u8]) -> Result<Vec<FractionalKey>, CodecError> {
+pub fn decode_keys(input: &mut &[u8]) -> Result<KeyList, CodecError> {
     let count = read_uvarint(input)? as usize;
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(KeyList::default());
     }
-    read_key_column(input, count)
+    read_key_column(input, count).map(KeyList)
 }
 
 /// Row or column keys a patch names, coded with [`encode_keys`].
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct KeyList(pub Vec<FractionalKey>);
+pub struct KeyList(pub smallvec::SmallVec<[FractionalKey; 1]>);
+
+impl<'a> FromIterator<&'a FractionalKey> for KeyList {
+    fn from_iter<I: IntoIterator<Item = &'a FractionalKey>>(iter: I) -> Self {
+        Self(iter.into_iter().cloned().collect())
+    }
+}
 
 #[derive(Default)]
 pub struct KeyListEncoder(<[u8] as Encode>::Encoder);
@@ -377,7 +383,7 @@ impl<'a> Decoder<'a, KeyList> for KeyListDecoder<'a> {
         let mut input = bytes.as_slice();
         let keys = decode_keys(&mut input).expect("malformed bitcode payload");
         assert!(input.is_empty(), "malformed bitcode payload");
-        KeyList(keys)
+        keys
     }
 }
 
@@ -390,7 +396,10 @@ fn write_key_column<T>(out: &mut Vec<u8>, items: &[T], key: impl Fn(&T) -> &Frac
     write_session_column(out, items.iter().map(|e| session_of(key(e))));
 }
 
-fn read_key_column(input: &mut &[u8], count: usize) -> Result<Vec<FractionalKey>, CodecError> {
+fn read_key_column<C: FromIterator<FractionalKey>>(
+    input: &mut &[u8],
+    count: usize,
+) -> Result<C, CodecError> {
     let positions = read_key_positions(input, count)?;
     let sessions = read_session_column(input, count)?;
     positions
@@ -1233,8 +1242,8 @@ mod test {
         // cursor gets consumed in-place
         let decoded = decode_keys(&mut cursor).unwrap();
         assert!(cursor.is_empty());
-        assert_eq!(decoded, keys);
-        let list = KeyList(keys.to_vec());
+        assert_eq!(decoded.0.as_slice(), keys);
+        let list = KeyList(keys.into());
         assert_eq!(
             bitcode::decode::<KeyList>(&bitcode::encode(&list)).unwrap(),
             list

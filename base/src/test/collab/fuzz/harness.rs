@@ -148,6 +148,12 @@ fn apply_op(model: &mut UserModel<Stable>, op: &Op) {
             width,
             height,
         } => model.range_clear_formatting(&area(*sheet, *row, *col, *width, *height)),
+        Op::RowHeight {
+            sheet,
+            row,
+            count,
+            height,
+        } => model.set_rows_height(*sheet, *row, *row + *count - 1, *height),
     };
 }
 

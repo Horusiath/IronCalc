@@ -13,6 +13,7 @@ use crate::cf_types::{CfRule, CfRuleInput};
 use crate::collab::apply::{cell_deleted, owned_categories, SHEET_NAMES};
 use crate::collab::bind::{leaves, Host, MintPlan};
 use crate::collab::cf::cf_anchor;
+use crate::collab::codec::KeyList;
 use crate::collab::formula::{StableFormula, StableRef};
 use crate::collab::fractional_index::{CreateKeys, FractionalIndex, FractionalKey, KeyBuf};
 use crate::collab::hlc::Hlc;
@@ -22,11 +23,12 @@ use crate::collab::model::{
 };
 use crate::collab::naming::{defined_name_id, stable_id};
 use crate::collab::patch::{
-    group_cell_styles, group_cell_values, CellInput, CellTarget, CfProperty, ColState,
-    ColumnSnapshot, ConditionalFormatState, DefinedNameBody, DefinedNameId, DefinedNameProperty,
-    NamedStyle, NamedStyleId, NamedStyleProperty, Patch, PropKind, Property, RowSnapshot, RowState,
-    SeedCell, SeedValue, SheetContent, SheetId, SheetIndexSeed, SheetPropKind, SheetProperty,
-    SheetRestore, StableCfRule, StyleWrite, ValueWrite, WorkbookPropKind, WorkbookProperty,
+    group_cell_styles, group_cell_values, group_row_props, CellInput, CellTarget, CfProperty,
+    ColState, ColumnSnapshot, ConditionalFormatState, DefinedNameBody, DefinedNameId,
+    DefinedNameProperty, NamedStyle, NamedStyleId, NamedStyleProperty, Patch, PropKind, Property,
+    RowSnapshot, RowState, SeedCell, SeedValue, SheetContent, SheetId, SheetIndexSeed,
+    SheetPropKind, SheetProperty, SheetRestore, StableCfRule, StyleWrite, ValueWrite,
+    WorkbookPropKind, WorkbookProperty,
 };
 use crate::constants::{
     COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, LAST_COLUMN, LAST_ROW,
@@ -52,6 +54,7 @@ use crate::types::{
 use crate::tz::Tz;
 use crate::user_model::update_style;
 use crate::utils as common;
+use smallvec::smallvec;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -1362,6 +1365,7 @@ impl CollabModel<'_> {
                 }
             }
         } else if entire_row {
+            let mut rows = Vec::new();
             for row in area.row..area.row + area.height {
                 let index = &self.workbook.worksheets[i].index;
                 let Some(key) = Stable::row_at(index, row) else {
@@ -1372,15 +1376,10 @@ impl CollabModel<'_> {
                     .is_some_and(|r| r.custom_format);
                 let own = self.row_own_style(i, &key);
                 if styled {
-                    patches.push(Patch::SetRowProperty {
-                        sheet: id,
-                        row: key,
-                        props: Property::all(&Style::default()),
-                        ts: None,
-                        prev: Property::all(&own),
-                    });
+                    rows.push((key, Property::all(&Style::default()), Property::all(&own)));
                 }
             }
+            patches.extend(group_row_props(id, rows));
         }
         // Only the cells that exist: a whole-column range covers the sheet, not the grid.
         let sheet = &self.workbook.worksheets[i];
@@ -1455,6 +1454,7 @@ impl CollabModel<'_> {
         // Keys that have to exist first, kept apart from the writes so a no-op mints nothing.
         let mut mints = Vec::new();
         let mut writes = Vec::new();
+        let mut rows = Vec::new();
         let mut cells = Vec::new();
         let entire_column = area.row == 1 && area.height == LAST_ROW;
         let entire_row = area.column == 1 && area.width == LAST_COLUMN;
@@ -1532,13 +1532,7 @@ impl CollabModel<'_> {
                 let new = update_style(&old, style_path, value)?;
                 let (props, prev) = Property::diff(&old, &new);
                 if !props.is_empty() {
-                    writes.push(Patch::SetRowProperty {
-                        sheet: id,
-                        row: row_key,
-                        props,
-                        ts: None,
-                        prev,
-                    });
+                    rows.push((row_key, props, prev));
                 }
             }
         } else if area.height > 0 && area.width > 0 {
@@ -1553,8 +1547,9 @@ impl CollabModel<'_> {
                 }
             }
         }
-        if !writes.is_empty() || !cells.is_empty() {
+        if !writes.is_empty() || !rows.is_empty() || !cells.is_empty() {
             mints.extend(writes);
+            mints.extend(group_row_props(id, rows));
             mints.extend(group_cell_styles(id, cells));
             self.commit_local(mints);
         }
@@ -1687,7 +1682,7 @@ impl CollabModel<'_> {
         let key = self.row_key(i, id, row, &mut patches);
         patches.push(Patch::SetRowProperty {
             sheet: id,
-            row: key,
+            rows: KeyList(smallvec![key]),
             props: vec![property],
             ts: None,
             prev: prev.into_iter().collect(),
@@ -1713,7 +1708,7 @@ impl CollabModel<'_> {
         let key = self.row_key(i, id, row, &mut patches);
         patches.push(Patch::SetRowProperty {
             sheet: id,
-            row: key,
+            rows: KeyList(smallvec![key]),
             props: vec![property],
             ts: None,
             prev: prev.into_iter().collect(),
@@ -1735,7 +1730,7 @@ impl CollabModel<'_> {
         let (props, prev) = Property::diff(&old, style);
         patches.push(Patch::SetRowProperty {
             sheet: id,
-            row: key,
+            rows: KeyList(smallvec![key]),
             props,
             ts: None,
             prev,
@@ -1761,7 +1756,7 @@ impl CollabModel<'_> {
         let own = self.row_own_style(i, &key);
         self.commit_local(vec![Patch::SetRowProperty {
             sheet: id,
-            row: key,
+            rows: KeyList(smallvec![key]),
             props: Property::all(&Style::default()),
             ts: None,
             prev: Property::all(&own),
@@ -1898,18 +1893,12 @@ impl CollabModel<'_> {
             if prev.as_ref() == Some(&property) {
                 continue; // identity modification
             }
-            writes.push(Patch::SetRowProperty {
-                sheet: id,
-                row: key,
-                props: vec![property.clone()],
-                ts: None,
-                prev: prev.into_iter().collect(),
-            });
+            writes.push((key, vec![property.clone()], prev.into_iter().collect()));
         }
         if writes.is_empty() {
             return Ok(());
         }
-        patches.extend(writes);
+        patches.extend(group_row_props(id, writes));
         self.commit_local(patches);
         Ok(())
     }
@@ -3722,14 +3711,15 @@ pub(crate) const UNSUPPORTED: &str = "unsupported in collab mode";
 #[cfg(test)]
 mod test {
     #![allow(clippy::unwrap_used, clippy::panic)]
+
     use super::*;
-    use crate::collab::codec::KeyList;
     use crate::collab::fractional_index::virtual_key;
     use crate::collab::log::{SessionId, Snapshot};
     use crate::collab::patch::invert_patches;
     use crate::types::MergedCell;
     use crate::worksheet::WorksheetDimension;
     use crate::{Model, UserModel};
+    use smallvec::SmallVec;
 
     /// Replays what a framework would transport: each flushed [`Commit`] delivered as it stands.
     /// `session` is who the test believes authored them, checked against each commit.
@@ -5797,6 +5787,131 @@ mod test {
         }
     }
 
+    fn row_shapes(patches: &[Patch]) -> Vec<usize> {
+        let mut shapes: Vec<usize> = (patches.iter())
+            .filter_map(|p| match p {
+                Patch::SetRowProperty { rows, .. } => Some(rows.0.len()),
+                _ => None,
+            })
+            .collect();
+        shapes.sort();
+        shapes
+    }
+
+    #[test]
+    fn row_heights_emit_row_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_rows_height(0, 3, 4, 40.0).unwrap();
+        let setup = a.flush();
+        let before = projection(&a);
+
+        a.set_rows_height(0, 1, 1000, 30.0).unwrap();
+        let commits = a.flush();
+        // Rows 3 and 4 held another height, so their `prev` makes a group of their own.
+        assert_eq!(row_shapes(&commits[0].patches), [2, 998]);
+        for row in [1, 3, 1000] {
+            assert_eq!(a.get_row_height(0, row), Ok(30.0));
+        }
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &setup);
+        deliver(&mut b, 1, &commits);
+        assert_eq!(b.workbook, a.workbook);
+        undo_redo(&mut a, &commits[0], &before);
+
+        a.flush();
+        a.set_rows_height(0, 7, 7, 50.0).unwrap();
+        assert_eq!(row_shapes(&a.flush()[0].patches), [1]);
+    }
+
+    #[test]
+    fn whole_row_styles_emit_row_blocks() {
+        let rows = area(1, 1, LAST_COLUMN, 10);
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_row_style(0, 2, &italic()).unwrap();
+        a.set_user_input(0, 3, 1, "x".to_string()).unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+        let before = projection(&a);
+
+        a.update_range_style(&rows, "font.b", "true").unwrap();
+        let commits = a.flush();
+        // Row 2 is italic, but the write only lists bold: one group, two own styles.
+        let patches = &commits[0].patches;
+        assert_eq!(row_shapes(patches), [10]);
+        let is_row = |p: &Patch| matches!(p, Patch::SetRowProperty { .. });
+        let is_cell = |p: &Patch| matches!(p, Patch::SetCellStyle { .. });
+        assert!(patches.iter().rposition(is_row) < patches.iter().position(is_cell));
+        assert!(a.get_style_for_cell(0, 2, 3).unwrap().font.i);
+        assert!(a.get_style_for_cell(0, 5, 3).unwrap().font.b);
+        deliver(&mut b, 1, &commits);
+        assert_eq!(b.workbook, a.workbook);
+        undo_redo(&mut a, &commits[0], &before);
+        deliver(&mut b, 1, &a.flush());
+
+        let before = projection(&a);
+        a.range_clear_formatting(&rows).unwrap();
+        let commits = a.flush();
+        // Row 2 held bold italic, the rest bold.
+        assert_eq!(row_shapes(&commits[0].patches), [1, 9]);
+        assert_eq!(a.get_style_for_cell(0, 2, 3), Ok(Style::default()));
+        deliver(&mut b, 1, &commits);
+        assert_eq!(b.workbook, a.workbook);
+        undo_redo(&mut a, &commits[0], &before);
+    }
+
+    #[test]
+    fn undo_delete_restores_row_props_as_blocks() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_rows_height(0, 1, 20, 30.0).unwrap();
+        a.set_rows_height(0, 5, 6, 40.0).unwrap();
+        a.set_user_input(0, 21, 1, "x".to_string()).unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+        let before = projection(&a);
+
+        a.delete_rows(0, 1, 20).unwrap();
+        let delete = a.flush();
+        let undo = invert_patches(&delete[0].patches);
+        assert!(matches!(undo[0], Patch::InsertRows { .. }));
+        assert_eq!(row_shapes(&undo[1..3]), [2, 18]);
+        assert_eq!(row_shapes(&undo), [2, 18]);
+        a.commit_local(undo);
+        assert_eq!(projection(&a), before);
+        deliver(&mut b, 1, &delete);
+        deliver(&mut b, 1, &a.flush());
+        assert_eq!(b.workbook, a.workbook);
+    }
+
+    #[test]
+    fn row_block_skips_concurrently_deleted_row() {
+        let mut a = CollabModel::new(1);
+        a.new_sheet();
+        a.set_user_input(0, 5, 1, "x".to_string()).unwrap();
+        let mut b = CollabModel::new(2);
+        deliver(&mut b, 1, &a.flush());
+
+        // The delete is the newer write: the height it races with is lost on row 3 only.
+        a.set_rows_height(0, 1, 5, 30.0).unwrap();
+        b.delete_rows(0, 3, 1).unwrap();
+        let (heights, delete) = (a.flush(), b.flush());
+        assert_eq!(row_shapes(&heights[0].patches), [5]);
+        deliver(&mut a, 2, &delete);
+        deliver(&mut b, 1, &heights);
+        for m in [&a, &b] {
+            let sheet = &m.workbook.worksheets[0];
+            assert_eq!(sheet.index.rows.len(), 4);
+            assert!(sheet.index.hidden_rows.is_empty());
+            for row in 1..=4 {
+                assert_eq!(m.get_row_height(0, row), Ok(30.0), "row {row}");
+            }
+            assert_eq!(m.get_formatted_cell_value(0, 4, 1), Ok("x".to_string()));
+        }
+        assert_eq!(b.workbook, a.workbook);
+    }
+
     #[test]
     fn row_delete_drops_default_styled_cell() {
         let mut a = CollabModel::new(1);
@@ -5827,8 +5942,8 @@ mod test {
         a.delete_rows(0, 3, 1).unwrap();
         let setup = a.flush();
         let sheet = a.workbook.worksheets[0].sheet_id;
-        let rows: Vec<FractionalKey> = (1..=5).map(virtual_key).collect();
-        let cols: Vec<FractionalKey> = (1..=2).map(virtual_key).collect();
+        let rows: SmallVec<[FractionalKey; 1]> = (1..=5).map(virtual_key).collect();
+        let cols: SmallVec<[FractionalKey; 1]> = (1..=2).map(virtual_key).collect();
         let props = vec![Property::FontBold(true)];
         let patch = |at| Patch::SetCellStyle {
             sheet,

@@ -55,6 +55,7 @@ use crate::types::{
 };
 use crate::{COLUMN_WIDTH_FACTOR, ROW_HEIGHT_FACTOR};
 use bitcode::{Decode, Encode};
+use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
 
 /// Identifies a sheet. Minted by hashing the creating replica's session, so two peers adding a
@@ -191,7 +192,7 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
             }
             Patch::SetRowProperty {
                 sheet,
-                row,
+                rows,
                 props,
                 prev,
                 ..
@@ -199,7 +200,7 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                 if !prev.is_empty() {
                     out.push(Patch::SetRowProperty {
                         sheet: *sheet,
-                        row: row.clone(),
+                        rows: rows.clone(),
                         props: prev.clone(),
                         ts: None,
                         prev: props.clone(),
@@ -331,17 +332,13 @@ pub fn invert_patches(patches: &[Patch]) -> Vec<Patch> {
                 });
                 // Restores take the undo's stamp: at their captured one they would be older than the
                 // delete they undo, so dead.
+                let mut rows = Vec::new();
                 for snap in prev {
                     for (props, _) in &snap.props {
-                        out.push(Patch::SetRowProperty {
-                            sheet: *sheet,
-                            row: snap.key.clone(),
-                            props: props.clone(),
-                            ts: None,
-                            prev: Vec::new(),
-                        });
+                        rows.push((snap.key.clone(), props.clone(), Vec::new()));
                     }
                 }
+                out.extend(group_row_props(*sheet, rows));
                 for snap in prev {
                     for (col, input, _) in &snap.cell_values {
                         out.push(Patch::SetCellValue {
@@ -472,11 +469,12 @@ pub(crate) type ValueWrite = (StableCellAddress, Option<CellInput>, Option<CellI
 fn pack_cells<K: Encode + Clone, P>(
     writes: impl IntoIterator<Item = (StableCellAddress, K, P)>,
 ) -> Vec<(K, CellTarget, Vec<P>)> {
+    type Keys = SmallVec<[FractionalKey; 1]>;
     // The key, then each column with its rows and payloads, and where each column sits.
-    type Column<P> = (FractionalKey, Vec<FractionalKey>, Vec<P>);
+    type Column<P> = (FractionalKey, Keys, Vec<P>);
     type Group<K, P> = (K, Vec<Column<P>>, HashMap<FractionalKey, usize>);
     // Rows, columns, and each column's payloads.
-    type Block<P> = (Vec<FractionalKey>, Vec<FractionalKey>, Vec<Vec<P>>);
+    type Block<P> = (Keys, Keys, Vec<Vec<P>>);
     let mut buffer = bitcode::Buffer::new();
     let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut groups: Vec<Group<K, P>> = Vec::new();
@@ -492,7 +490,7 @@ fn pack_cells<K: Encode + Clone, P>(
         };
         let (_, columns, column_of) = &mut groups[g];
         let c = *column_of.entry(col.clone()).or_insert_with(|| {
-            columns.push((col, Vec::new(), Vec::new()));
+            columns.push((col, SmallVec::new(), Vec::new()));
             columns.len() - 1
         });
         columns[c].1.push(row);
@@ -508,7 +506,7 @@ fn pack_cells<K: Encode + Clone, P>(
                     blocks[b].1.push(col);
                     blocks[b].2.push(payloads);
                 }
-                None => blocks.push((rows, vec![col], vec![payloads])),
+                None => blocks.push((rows, smallvec![col], vec![payloads])),
             }
         }
         for (mut rows, mut cols, payloads) in blocks {
@@ -559,6 +557,38 @@ pub(crate) fn group_cell_values(id: SheetId, writes: Vec<ValueWrite>) -> Vec<Pat
             prev,
         })
         .collect()
+}
+
+/// One row's property write: `(row, props, prev)`.
+pub(crate) type RowWrite = (FractionalKey, Vec<Property>, Vec<Property>);
+
+/// Group row writes into patches by `(props, prev)`: groups in first-seen order, rows in write
+/// order.
+pub(crate) fn group_row_props(id: SheetId, writes: Vec<RowWrite>) -> Vec<Patch> {
+    type Group = ((Vec<Property>, Vec<Property>), KeyList);
+    // Property is not `Hash`, so groups are keyed by their bitcode bytes.
+    let mut buffer = bitcode::Buffer::new();
+    let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for (row, props, prev) in writes {
+        let key = (props, prev);
+        let bytes = buffer.encode(&key);
+        match group_of.get(bytes) {
+            Some(&g) => groups[g].1 .0.push(row),
+            None => {
+                group_of.insert(bytes.to_vec(), groups.len());
+                groups.push((key, KeyList(smallvec![row])));
+            }
+        }
+    }
+    let patch = |((props, prev), rows): Group| Patch::SetRowProperty {
+        sheet: id,
+        rows,
+        props,
+        ts: None,
+        prev,
+    };
+    groups.into_iter().map(patch).collect()
 }
 
 /// The cells a patch writes, fixed by its author: rows inserted later are not covered.
@@ -650,10 +680,11 @@ pub enum Patch {
         #[bitcode(skip)]
         prev: Vec<FractionalKey>,
     },
-    /// The listed properties of the row. `Width` does not apply to a row and is ignored.
+    /// The listed properties of every row `rows` names. `Width` does not apply to a row and is
+    /// ignored.
     SetRowProperty {
         sheet: SheetId,
-        row: FractionalKey,
+        rows: KeyList,
         props: Vec<Property>,
 
         /// See [`Patch::SetCellValue`]'s `ts`.
@@ -1719,7 +1750,10 @@ mod test {
             },
             Patch::SetCellValue {
                 sheet: 7,
-                at: CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3)])),
+                at: CellTarget::Block(
+                    KeyList(smallvec![key(1), key(2)]),
+                    KeyList(smallvec![key(3)]),
+                ),
                 value: None,
                 ts: None,
                 prev: Vec::new(),
@@ -1733,7 +1767,10 @@ mod test {
             },
             Patch::SetCellStyle {
                 sheet: 7,
-                at: CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3)])),
+                at: CellTarget::Block(
+                    KeyList(smallvec![key(1), key(2)]),
+                    KeyList(smallvec![key(3)]),
+                ),
                 props: vec![Property::FontBold(true)],
                 ts: None,
                 prev: Vec::new(),
@@ -1754,7 +1791,7 @@ mod test {
             },
             Patch::SetRowProperty {
                 sheet: 7,
-                row: key(1),
+                rows: KeyList(smallvec![key(1)]),
                 props: vec![Property::Height(33.0)],
                 // A restore's stamp travels: it is not `#[bitcode(skip)]` undo data.
                 ts: Some(Timestamp::new(Hlc::new(42), 3)),
@@ -1783,7 +1820,7 @@ mod test {
             },
             Patch::SetRowProperty {
                 sheet: 7,
-                row: key(1),
+                rows: KeyList(smallvec![key(1), key(2)]),
                 props: vec![Property::NumFmt("0.00".to_string())],
                 ts: None,
                 prev: Vec::new(),
@@ -1943,7 +1980,10 @@ mod test {
     #[test]
     fn invert_value_block() {
         let text = |s: &str| Some(CellInput::Text(s.to_string()));
-        let at = CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3), key(4)]));
+        let at = CellTarget::Block(
+            KeyList(smallvec![key(1), key(2)]),
+            KeyList(smallvec![key(3), key(4)]),
+        );
         // Rows outer: (1, 3), (1, 4), (2, 3), (2, 4).
         let clear = vec![Patch::SetCellValue {
             sheet: 7,
@@ -1959,7 +1999,10 @@ mod test {
             ts: None,
             prev: vec![None; cells],
         };
-        let a = CellTarget::Block(KeyList(vec![key(1), key(2)]), KeyList(vec![key(3)]));
+        let a = CellTarget::Block(
+            KeyList(smallvec![key(1), key(2)]),
+            KeyList(smallvec![key(3)]),
+        );
         assert_eq!(
             invert_patches(&clear),
             [
@@ -1975,6 +2018,40 @@ mod test {
     }
 
     #[test]
+    fn group_and_invert_row_props() {
+        let h = |height| vec![Property::Height(height)];
+        let writes = vec![
+            (key(1), h(30.0), h(15.0)),
+            (key(2), h(30.0), h(40.0)),
+            (key(3), h(30.0), h(15.0)),
+        ];
+        let patches = group_row_props(7, writes);
+        let patch = |rows, props, prev| Patch::SetRowProperty {
+            sheet: 7,
+            rows,
+            props,
+            ts: None,
+            prev,
+        };
+        let both = || KeyList(smallvec![key(1), key(3)]);
+        assert_eq!(
+            patches,
+            [
+                patch(both(), h(30.0), h(15.0)),
+                patch(KeyList(smallvec![key(2)]), h(30.0), h(40.0)),
+            ]
+        );
+        // The inverse keeps each patch's rows.
+        assert_eq!(
+            invert_patches(&patches),
+            [
+                patch(KeyList(smallvec![key(2)]), h(40.0), h(30.0)),
+                patch(both(), h(15.0), h(30.0)),
+            ]
+        );
+    }
+
+    #[test]
     fn patch_wire_round_trip() {
         let patches = every_variant();
         let bytes = encode_patches(&patches).unwrap();
@@ -1984,7 +2061,7 @@ mod test {
         // Undo data never leaves the replica that produced it: it decodes back as the default.
         let local = vec![Patch::SetRowProperty {
             sheet: 7,
-            row: key(1),
+            rows: KeyList(smallvec![key(1)]),
             props: vec![Property::Hidden(true)],
             ts: None,
             prev: vec![Property::Hidden(false)],

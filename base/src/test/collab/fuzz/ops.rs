@@ -76,6 +76,13 @@ pub(crate) enum Op {
         width: i32,
         height: i32,
     },
+    /// `set_rows_height` over `count` rows from `row`.
+    RowHeight {
+        sheet: u32,
+        row: i32,
+        count: i32,
+        height: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +112,7 @@ pub(crate) struct OpWeights {
     pub redo: u32,
     pub set_style: u32,
     pub clear_formatting: u32,
+    pub row_height: u32,
 }
 
 impl Default for OpWeights {
@@ -122,12 +130,13 @@ impl Default for OpWeights {
             redo: 3,
             set_style: 6,
             clear_formatting: 3,
+            row_height: 3,
         }
     }
 }
 
 impl OpWeights {
-    fn table(&self) -> [u32; 12] {
+    fn table(&self) -> [u32; 13] {
         [
             self.set_input,
             self.clear,
@@ -141,6 +150,7 @@ impl OpWeights {
             self.redo,
             self.set_style,
             self.clear_formatting,
+            self.row_height,
         ]
     }
 }
@@ -179,6 +189,9 @@ const STYLES: &[(&str, &str)] = &[
     ("fill.fg_color", "#FFFF00"),
     ("num_fmt", "0.00%"),
 ];
+
+/// Few heights, so rows often already hold the one written and spans mix old heights.
+const ROW_HEIGHTS: &[f64] = &[10.0, 30.0, 45.0];
 
 /// `(row, col, width, height)` of a style range: now and then a whole column or row.
 fn style_area(rng: &mut Rng, cfg: &FuzzConfig, row: i32, col: i32) -> (i32, i32, i32, i32) {
@@ -255,6 +268,12 @@ pub(crate) fn next_op(rng: &mut Rng, cfg: &FuzzConfig, peer: &UserModel<Stable>)
                     height,
                 })
             }
+            12 => Some(Op::RowHeight {
+                sheet,
+                row,
+                count: rng.random_range(1..=(cfg.max_rows - row + 1).min(4)),
+                height: *ROW_HEIGHTS.choose(rng).unwrap(),
+            }),
             _ => unreachable!(),
         };
         if let Some(op) = op {

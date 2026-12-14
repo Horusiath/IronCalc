@@ -1575,7 +1575,7 @@ impl CollabModel<'_> {
             }
             Patch::SetRowProperty {
                 sheet,
-                row,
+                rows,
                 props,
                 ts: at_ts,
                 ..
@@ -1584,36 +1584,44 @@ impl CollabModel<'_> {
                     return Ok(());
                 };
                 let ts = at_ts.as_ref().unwrap_or(ts);
-                let index = &mut self.workbook.worksheets[i].index;
-                let row_deleted =
-                    (index.rows.entry_by_id(row)).is_some_and(|e| ts.hlc <= e.removed_at);
-                let won = winning(&mut index.registers.rows, |k| (row.clone(), k), props, ts);
-                if row_deleted || won.is_empty() {
-                    return Ok(());
-                }
-                let own = self.workbook.worksheets[i]
-                    .row_by_key(row)
-                    .filter(|r| r.custom_format)
-                    .map_or(0, |r| r.s);
-                let s = overlay(&mut self.workbook.styles, own, &won);
-                let key = row;
-                let row = self.workbook.worksheets[i].row_mut(key);
-                row.s = s;
-                row.custom_format = s != 0;
-                // A row has no width; the kinds it does not own are simply skipped.
-                for property in won {
-                    match property {
-                        Property::Height(height) => {
-                            row.height = *height;
-                            row.custom_height = true;
-                        }
-                        Property::Hidden(hidden) => row.hidden = *hidden,
-                        _ => {}
+                // Own → resulting style index, for rows where every prop won.
+                let mut overlays: HashMap<i32, i32> = HashMap::new();
+                for key in &rows.0 {
+                    let index = &mut self.workbook.worksheets[i].index;
+                    let row_deleted =
+                        (index.rows.entry_by_id(key)).is_some_and(|e| ts.hlc <= e.removed_at);
+                    let won = winning(&mut index.registers.rows, |k| (key.clone(), k), props, ts);
+                    if row_deleted || won.is_empty() {
+                        continue;
                     }
-                }
-                // Back to defaults: no record, as a delete leaves it.
-                if row.is_empty() {
-                    self.workbook.worksheets[i].remove_row_record(key);
+                    let own = self.workbook.worksheets[i]
+                        .row_by_key(key)
+                        .filter(|r| r.custom_format)
+                        .map_or(0, |r| r.s);
+                    let styles = &mut self.workbook.styles;
+                    let s = if won.len() == props.len() {
+                        *(overlays.entry(own)).or_insert_with(|| overlay(styles, own, &won))
+                    } else {
+                        overlay(styles, own, &won)
+                    };
+                    let row = self.workbook.worksheets[i].row_mut(key);
+                    row.s = s;
+                    row.custom_format = s != 0;
+                    // A row has no width; the kinds it does not own are simply skipped.
+                    for property in won {
+                        match property {
+                            Property::Height(height) => {
+                                row.height = *height;
+                                row.custom_height = true;
+                            }
+                            Property::Hidden(hidden) => row.hidden = *hidden,
+                            _ => {}
+                        }
+                    }
+                    // Back to defaults: no record, as a delete leaves it.
+                    if row.is_empty() {
+                        self.workbook.worksheets[i].remove_row_record(key);
+                    }
                 }
             }
             Patch::SetColumnSpan {
@@ -2410,12 +2418,14 @@ mod test {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::cf_types::CfRule;
+    use crate::collab::codec::KeyList;
     use crate::collab::model::CommentBody;
     use crate::collab::model::StableRange;
     use crate::collab::patch::CellTarget;
     use crate::collab::patch::DefinedNameBody;
     use crate::constants::{COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH};
     use crate::types::{Color, RangeRef, Theme};
+    use smallvec::smallvec;
 
     /// Method-syntax delivery, chainable straight off [`rec`].
     trait Deliver {
@@ -2633,7 +2643,7 @@ mod test {
                 },
                 Patch::SetRowProperty {
                     sheet: SHEET,
-                    row: rows[0].clone(),
+                    rows: KeyList(smallvec![rows[0].clone()]),
                     props: vec![Property::Height(33.0)],
                     ts: None,
                     prev: Vec::new(),
@@ -2858,7 +2868,6 @@ mod test {
 
     #[test]
     fn degenerate_value_blocks_from_a_peer() {
-        use crate::collab::codec::KeyList;
         use crate::collab::patch::{decode_patches, encode_patches};
 
         let rows: Vec<FractionalKey> = (1..=3).map(virtual_key).collect();
@@ -2875,7 +2884,7 @@ mod test {
             prev: Vec::new(),
         };
         let block = |r: &[FractionalKey], c: &[FractionalKey]| {
-            CellTarget::Block(KeyList(r.to_vec()), KeyList(c.to_vec()))
+            CellTarget::Block(KeyList(r.into()), KeyList(c.into()))
         };
         let hlc = Hlc::now();
         let at = CellTarget::Cell((rows[1].clone(), cols[2].clone()));

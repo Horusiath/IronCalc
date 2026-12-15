@@ -15,7 +15,7 @@ pub const DEFLATE: u8 = 1;
 pub const COMPRESS_THRESHOLD: usize = 1024;
 /// Largest decompressed batch accepted, against decompression bombs.
 pub const MAX_BATCH: u64 = 512 << 20;
-const LEVEL: u32 = 6;
+const LEVEL: u32 = 1;
 
 /// Encodes a batch for transport, deflated if it is at least [`COMPRESS_THRESHOLD`] bytes and shrinks.
 pub fn encode_batch(commits: &[Commit]) -> Vec<u8> {

@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::collab::log::Commit;
 use crate::collab::model::{ColSpan, CollabModel, Stable};
+use crate::collab::transport::decode_batch;
 use crate::expressions::types::Area;
 use crate::types::{Col, Row, Style, Workbook, Worksheet};
 use crate::UserModel;
@@ -39,7 +39,7 @@ impl Peers {
 
     fn sync(&mut self, from: usize, to: usize) -> Result<(), String> {
         let bytes = self.models[from].flush_send_queue();
-        let commits: Vec<Commit> = bitcode::decode(&bytes).map_err(|e| e.to_string())?;
+        let commits = decode_batch(&bytes).map_err(|e| e.to_string())?;
         if !commits.is_empty() {
             for (other, queue) in self.outbox[from].iter_mut().enumerate() {
                 if other != from {
@@ -220,7 +220,7 @@ fn check_peers(peers: &mut Peers) -> Result<(), String> {
 fn check_fresh_replay(peers: &Peers) -> Result<(), String> {
     let mut fresh = CollabModel::new(peers.models.len() as u32 + 1);
     for bytes in &peers.log0 {
-        let commits: Vec<Commit> = bitcode::decode(bytes).map_err(|e| e.to_string())?;
+        let commits = decode_batch(bytes).map_err(|e| e.to_string())?;
         fresh
             .apply_batch(&commits)
             .map_err(|e| format!("fresh replica rejected a batch: {e}"))?;

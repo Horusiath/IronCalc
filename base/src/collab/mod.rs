@@ -17,6 +17,7 @@ pub mod presence;
 pub mod registers;
 pub mod run_tree;
 pub mod spill;
+pub mod transport;
 pub mod varint;
 
 pub type DynError = Box<dyn std::error::Error>;

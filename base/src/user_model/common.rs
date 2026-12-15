@@ -2341,7 +2341,7 @@ impl<'a> UserModel<'a, crate::collab::model::Stable> {
     /// See also:
     /// * [UserModel::apply_external_diffs]
     pub fn flush_send_queue(&mut self) -> Vec<u8> {
-        bitcode::encode(&self.model.flush())
+        crate::collab::transport::encode_batch(&self.model.flush())
     }
 
     /// Applies commits authored by other replicas. They are somebody else's history, so they never
@@ -2350,10 +2350,9 @@ impl<'a> UserModel<'a, crate::collab::model::Stable> {
     /// See also:
     /// * [UserModel::flush_send_queue]
     pub fn apply_external_diffs(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
-        use crate::collab::log::Commit;
         // Malformed bytes can panic inside the bitcode decoder; hardening it is deferred.
-        let commits: Vec<Commit> =
-            bitcode::decode(diff_list_str).map_err(|_| "Error parsing diff list".to_string())?;
+        let commits = crate::collab::transport::decode_batch(diff_list_str)
+            .map_err(|_| "Error parsing diff list".to_string())?;
         self.model
             .apply_batch(&commits)
             .map_err(|e| e.to_string())?;
